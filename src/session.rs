@@ -164,7 +164,7 @@ struct Session {
     steam: Option<WINDOWPLACEMENT>,
     was_big: bool,
     known: HashSet<usize>,
-    attempt: Option<(usize, Instant)>,
+    attempts: std::collections::HashMap<usize, crate::focus::Attempt>,
     next: Instant,
     returning: Option<Instant>,
     pass: u8,
@@ -191,7 +191,7 @@ impl Session {
                 .filter(|w| game(&w.path))
                 .map(|w| w.h as usize)
                 .collect(),
-            attempt: None,
+            attempts: Default::default(),
             next: Instant::now(),
             returning: None,
             pass: 0,
@@ -259,6 +259,8 @@ impl Session {
         let list = windows();
         self.known
             .retain(|h| list.iter().any(|w| w.h as usize == *h));
+        self.attempts
+            .retain(|id, _| !self.known.contains(id) && list.iter().any(|w| w.h as usize == *id));
         for w in list.iter().filter(|w| game(&w.path)) {
             let id = w.h as usize;
             if self.known.contains(&id) {
@@ -307,22 +309,12 @@ impl Session {
                     self.known.insert(id);
                     continue;
                 }
-                if !matches!(self.attempt,Some((a,_)) if a==id) {
+                let attempt = self.attempts.entry(id).or_insert_with(|| {
                     log("INFO Steam game detected");
-                    self.attempt = Some((id, now))
-                }
-                if SetForegroundWindow(w.h) != 0 {
-                    log("INFO new Steam game foreground");
+                    Default::default()
+                });
+                if attempt.poll(w.h, fg, steam(&foreground)) {
                     self.known.insert(id);
-                } else {
-                    log("WARN foreground request declined");
-                    if self
-                        .attempt
-                        .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(4))
-                    {
-                        log("WARN Windows denied foreground");
-                        self.known.insert(id);
-                    }
                 }
                 break;
             }

@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod focus;
 mod journal;
 use journal::log;
 mod audio;
