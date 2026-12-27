@@ -52,6 +52,13 @@ pub fn listen() -> Receiver<String> {
             }
             if !last.is_empty() && ticks < 12 {
                 ticks += 1;
+                if ticks == 12
+                    && crate::file("settings").exists()
+                    && std::fs::read_to_string(crate::file("settings"))
+                        .is_ok_and(|s| s.lines().skip(1).any(|k| k == last))
+                {
+                    crate::shell::wake()
+                }
                 if ticks == 12 && tx.send(last.clone()).is_err() {
                     break;
                 }

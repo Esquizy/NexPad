@@ -13,6 +13,20 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
+// Wake a hidden winit viewport even if Windows stopped sending redraw events.
+pub fn wake() {
+    unsafe {
+        let h = FindWindowW(null(), wide("NexPad").as_ptr());
+        let mut pid = 0;
+        if !h.is_null()
+            && GetWindowThreadProcessId(h, &mut pid) != 0
+            && pid == std::process::id()
+            && IsWindowVisible(h) == 0
+        {
+            ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+        }
+    }
+}
 pub static READY: AtomicBool = AtomicBool::new(false);
 pub static RESCUE: AtomicU8 = AtomicU8::new(0);
 const BACK: i32 = 88;
@@ -60,10 +74,12 @@ unsafe fn icon(h: HWND, action: u32) -> bool {
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
     if m == WM_APP + 2 || (m == WM_APP + 1 && matches!(l as u32, WM_LBUTTONUP | WM_RBUTTONUP)) {
         let _ = TX.get().unwrap().send(true);
+        wake();
         return 0;
     }
     if m == WM_APP + 3 {
         let _ = TX.get().unwrap().send(false);
+        wake();
         return 0;
     }
     // Run independently of the rendering loop, including before the first window opens.
@@ -80,7 +96,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         match result {
             Ok(()) => {
                 crate::log("INFO emergency monitors applied");
-                RESCUE.store(1, Ordering::Release)
+                RESCUE.store(1, Ordering::Release);
+                wake();
             }
             Err(e) => {
                 crate::log(&format!("ERROR emergency {e}"));

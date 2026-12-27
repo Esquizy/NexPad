@@ -24,7 +24,7 @@ struct App {
     startup: bool,
     active: Option<usize>,
     status: String,
-    session: Option<session::Session>,
+    session: session::Worker,
     exit: bool,
     initial: Option<usize>,
     hdmi_attempts: u8,
@@ -67,17 +67,13 @@ impl App {
         names.sort();
         let mut wanted = target.names();
         wanted.sort();
+        self.session.capture()?;
         if names == wanted {
             return self.finish(i);
         }
-        let captured = if self.session.as_ref().is_none_or(|s| s.returning()) {
-            Some(session::Session::capture())
-        } else {
-            None
-        };
-        target.set(true)?;
-        if let Some(s) = captured {
-            self.session = Some(s)
+        if let Err(e) = target.set(true) {
+            self.session.cancel();
+            return Err(e);
         }
         log("INFO display applied");
         self.finish(i)
@@ -85,11 +81,7 @@ impl App {
     fn finish(&mut self, i: usize) -> Result<(), String> {
         self.active = Some(i);
         if i == 0 {
-            if let Some(s) = self.session.as_mut() {
-                s.restore()
-            }
-        } else if self.session.is_none() {
-            self.session = Some(session::Session::capture())
+            self.session.restore()
         }
         let out = match i {
             0 => fs::read_to_string(file("audio")).ok(),
@@ -215,9 +207,6 @@ impl eframe::App for App {
             }
             2 => self.status = "Ошибка возврата на мониторы. См. логи".into(),
             _ => {}
-        }
-        if self.session.as_mut().is_some_and(|s| s.tick()) {
-            self.session = None
         }
         if self.hdmi_attempts > 0 && self.active == Some(2) {
             self.hdmi_attempts -= 1;
@@ -466,7 +455,7 @@ fn main() -> eframe::Result {
                 startup,
                 active: None,
                 status: "ТВ открывает Steam Big Picture   •   × сворачивает в трей".into(),
-                session: None,
+                session: session::Worker::new(),
                 exit: false,
                 icon,
             }))

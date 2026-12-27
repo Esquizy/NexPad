@@ -94,7 +94,62 @@ fn placement(h: HWND) -> Option<WINDOWPLACEMENT> {
         (GetWindowPlacement(h, &mut p) != 0).then_some(p)
     }
 }
-pub struct Session {
+// Keep Explorer COM objects on one apartment. Continue monitoring while the UI is hidden.
+pub struct Worker(std::sync::mpsc::Sender<Action>);
+enum Action {
+    Capture(std::sync::mpsc::Sender<()>),
+    Restore,
+    Cancel,
+}
+impl Worker {
+    pub fn new() -> Self {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            unsafe {
+                windows_sys::Win32::System::Com::CoInitializeEx(null_mut(), 2);
+            }
+            let mut current: Option<Session> = None;
+            loop {
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(Action::Capture(done)) => {
+                        if current.as_ref().is_none_or(Session::returning) {
+                            current = Some(Session::capture())
+                        }
+                        if done.send(()).is_err() {
+                            current = None
+                        }
+                    }
+                    Ok(Action::Restore) => {
+                        if let Some(s) = current.as_mut() {
+                            s.restore()
+                        }
+                    }
+                    Ok(Action::Cancel) => current = None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                if current.as_mut().is_some_and(Session::tick) {
+                    current = None
+                }
+            }
+        });
+        Self(tx)
+    }
+    pub fn capture(&self) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = self.0.send(Action::Capture(tx));
+        rx.recv_timeout(Duration::from_secs(4))
+            .map_err(|_| "Не удалось сохранить рабочий стол. Повторите переключение.".to_string())
+    }
+    pub fn restore(&self) {
+        let _ = self.0.send(Action::Restore);
+    }
+    pub fn cancel(&self) {
+        let _ = self.0.send(Action::Cancel);
+    }
+}
+struct Session {
     icons: Option<Icons>,
     steam: Option<WINDOWPLACEMENT>,
     was_big: bool,
