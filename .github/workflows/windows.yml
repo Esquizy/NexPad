@@ -1,0 +1,41 @@
+name: NexPad
+on:
+  push:
+    branches: [main, dev]
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: Copy-Item target/release/nexpad.exe NexPad.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NexPad-Windows
+          path: NexPad.exe
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: NexPad-Windows
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = 'v' + (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $v) { throw 'Version mismatch' }
+          gh release view $v 2>$null
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+          gh release create $v NexPad.exe --title "NexPad $v" --target $env:GITHUB_SHA --notes-file CHANGELOG.md
+
