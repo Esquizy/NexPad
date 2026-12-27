@@ -4,7 +4,11 @@ use std::time::Duration;
 pub fn listen() -> Receiver<String> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let Ok(mut g) = Gilrs::new() else { return };
+        let Ok(mut g) = Gilrs::new() else {
+            crate::log("ERROR controller initialization");
+            return;
+        };
+        crate::log(&format!("INFO controllers={}", g.gamepads().count()));
         let keys = [
             (South, "A/×"),
             (East, "B/○"),
@@ -24,7 +28,13 @@ pub fn listen() -> Receiver<String> {
         let mut last = String::new();
         let mut ticks = 0;
         loop {
-            while g.next_event().is_some() {}
+            while let Some(e) = g.next_event() {
+                match e.event {
+                    gilrs::EventType::Connected => crate::log("INFO controller connected"),
+                    gilrs::EventType::Disconnected => crate::log("INFO controller disconnected"),
+                    _ => {}
+                }
+            }
             let chord = g
                 .gamepads()
                 .map(|(_, p)| {

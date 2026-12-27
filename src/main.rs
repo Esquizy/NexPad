@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+mod journal;
+use journal::log;
 mod audio;
 mod display;
 mod pad;
@@ -46,11 +48,14 @@ impl App {
         )
         .is_err()
         {
+            log("ERROR settings write");
             self.status = "Не удалось сохранить настройки".into()
         }
     }
     fn start(&mut self, i: usize) -> Result<(), String> {
+        log(&format!("INFO profile requested {}", MODES[i]));
         let old = display::active()?;
+        log(&format!("INFO active screens={}", old.names().len()));
         if let Some(pc) = old.monitors() {
             self.pc = Some(pc);
             if i != 0 {
@@ -72,6 +77,7 @@ impl App {
         if i != 0 || !self.pc.as_ref().is_some_and(|l| l.set(true).is_ok()) {
             target.set(true)?
         }
+        log("INFO display applied; pending confirmation");
         self.pending = Some(Pending {
             old,
             mode: i,
@@ -87,7 +93,22 @@ impl App {
             1 => audio::find("DP-HS-1015").ok(),
             _ => audio::find("TV-Station").ok(),
         };
-        let ok = out.is_some_and(|id| audio::select(&id).is_ok());
+        let ok = match out {
+            Some(id) => match audio::select(&id) {
+                Ok(()) => {
+                    log("INFO audio selected");
+                    true
+                }
+                Err(e) => {
+                    log(&format!("ERROR audio HRESULT={:?}", e.code()));
+                    false
+                }
+            },
+            None => {
+                log("WARN audio endpoint unavailable");
+                false
+            }
+        };
         if i != 0 {
             unsafe {
                 use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOW};
@@ -102,9 +123,13 @@ impl App {
                 ) as usize
                     <= 32
                 {
+                    log("ERROR Steam launch");
                     return Err("Не удалось открыть Steam".into());
                 }
             }
+        }
+        if i != 0 {
+            log("INFO Steam URI dispatched")
         }
         self.status = if !ok && i != 0 {
             "Экран включён, проверьте устройство вывода звука".into()
@@ -117,16 +142,24 @@ impl App {
     }
     fn confirm(&mut self, yes: bool) {
         if let Some(p) = self.pending.take() {
+            log(&format!("INFO confirmation={yes}"));
             if yes {
                 if let Err(e) = self.finish(p.mode) {
+                    log(&format!("ERROR {e}"));
                     self.status = e
                 }
             } else {
                 self.status = p
                     .old
                     .set(true)
-                    .map(|_| "Восстановлены предыдущие экраны".into())
-                    .unwrap_or_else(|e| e)
+                    .map(|_| {
+                        log("INFO rollback succeeded");
+                        "Восстановлены предыдущие экраны".into()
+                    })
+                    .unwrap_or_else(|e| {
+                        log(&format!("ERROR {e}"));
+                        e
+                    })
             }
         }
     }
@@ -136,6 +169,7 @@ impl App {
             return;
         }
         if let Err(e) = self.start(i) {
+            log(&format!("ERROR {e}"));
             self.status = e
         }
         if self.pending.is_some() {
@@ -179,18 +213,21 @@ impl eframe::App for App {
         c.request_repaint_after(Duration::from_millis(120));
         while let Ok(open) = self.rx.try_recv() {
             if open {
+                log("INFO window restored");
                 show(c)
             } else if self.pending.is_none() {
                 self.exit = true
             }
         }
         if self.exit {
+            log("INFO exit");
             shell::close(self.h);
             c.send_viewport_cmd(V::Close);
             return;
         }
         if c.input(|i| i.viewport().close_requested()) && self.h != 0 {
             c.send_viewport_cmd(V::CancelClose);
+            log("INFO hide to tray");
             c.send_viewport_cmd(V::Visible(false))
         }
         if self
@@ -198,6 +235,7 @@ impl eframe::App for App {
             .as_ref()
             .is_some_and(|p| Instant::now() >= p.until)
         {
+            log("WARN display timeout");
             self.confirm(false)
         }
         while let Ok(key) = self.pad.try_recv() {
@@ -207,10 +245,12 @@ impl eframe::App for App {
                         k.clear()
                     }
                 }
+                log(&format!("INFO hotkey assigned profile={i}"));
                 self.hot[i] = key;
                 self.status = "Сочетание сохранено".into();
                 self.save()
             } else if let Some(i) = self.hot.iter().position(|k| *k == key) {
+                log("INFO hotkey activated");
                 self.mode(i, c)
             }
         }
@@ -243,6 +283,7 @@ impl eframe::App for App {
                     }
                     if btn(u, "×", 46., 36., false) {
                         if self.h != 0 {
+                            log("INFO hide to tray");
                             c.send_viewport_cmd(V::Visible(false))
                         } else {
                             self.exit = true
@@ -305,32 +346,54 @@ impl eframe::App for App {
                             match shell::startup(!self.startup) {
                                 Ok(()) => {
                                     self.startup = !self.startup;
+                                    log(&format!("INFO startup setting={}", self.startup));
                                     self.save()
                                 }
-                                Err(e) => self.status = e,
+                                Err(e) => {
+                                    log("ERROR startup setting");
+                                    self.status = e
+                                }
                             }
                         }
                         if btn(u, "Создать ярлык", 220., 44., false) {
+                            log("INFO shortcut requested");
                             self.status = shell::shortcut()
                                 .map(|_| "Ярлык создан на рабочем столе".into())
-                                .unwrap_or_else(|e| e)
+                                .unwrap_or_else(|e| {
+                                    log(&format!("ERROR {e}"));
+                                    e
+                                })
                         }
                     });
                 }
                 u.horizontal(|u| {
-                    if btn(u, "Обновить", 150., 40., false) {
+                    if btn(u, "Обновить", 112., 40., false) {
                         if self.h != 0 {
+                            log("INFO update requested");
                             self.status = shell::ps(include_str!("update.ps1"), self.h)
                                 .map(|_| "Проверка GitHub Releases…".into())
-                                .unwrap_or_else(|e| e)
+                                .unwrap_or_else(|e| {
+                                    log(&format!("ERROR {e}"));
+                                    e
+                                })
                         }
                     }
-                    if btn(u, "Сброс кнопок", 160., 40., false) {
+                    if btn(u, "Сброс кнопок", 132., 40., false) {
+                        log("INFO hotkeys reset");
                         self.hot = Default::default();
                         self.record = None;
                         self.save()
                     }
-                    if btn(u, "Выход", 120., 40., false) {
+                    if btn(u, "Логи", 80., 40., false) {
+                        if std::process::Command::new("explorer.exe")
+                            .arg(file("logs"))
+                            .spawn()
+                            .is_err()
+                        {
+                            self.status = "Не удалось открыть журнал".into()
+                        }
+                    }
+                    if btn(u, "Выход", 96., 40., false) {
                         self.confirm(false);
                         self.exit = true
                     }
@@ -340,16 +403,19 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result {
+    journal::init();
     unsafe {
         windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 2);
     }
     if shell::existing() {
+        log("INFO reopen existing instance");
         return Ok(());
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let h = shell::tray(tx);
     let hidden = h != 0 && std::env::args().any(|a| a == "--tray");
     fs::create_dir_all(file("")).ok();
+    log(&format!("INFO tray={} hidden={hidden}", h != 0));
     let conf = fs::read_to_string(file("settings")).unwrap_or_default();
     let mut lines = conf.split('\n');
     let startup = lines.next() == Some("true");
@@ -384,7 +450,7 @@ fn main() -> eframe::Result {
         .with_transparent(true)
         .with_resizable(false)
         .with_visible(true);
-    eframe::run_native(
+    let result = eframe::run_native(
         "NexPad",
         eframe::NativeOptions {
             viewport,
@@ -418,7 +484,11 @@ fn main() -> eframe::Result {
                 icon,
             }))
         }),
-    )
+    );
+    if result.is_err() {
+        log("ERROR UI failed")
+    }
+    result
 }
 
 #[cfg(test)]
