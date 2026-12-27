@@ -69,10 +69,10 @@ impl App {
         let mut wanted = target.names();
         wanted.sort();
         self.session.capture()?;
-        if names == wanted {
+        if names == wanted && old.signal().is_some_and(display::Signal::stable) {
             return self.finish(i);
         }
-        if let Err(e) = target.set(true) {
+        if let Err(e) = display::apply_tv(&target) {
             self.session.cancel();
             return Err(e);
         }
@@ -455,7 +455,7 @@ fn main() -> eframe::Result {
                 record: None,
                 startup,
                 active: None,
-                status: "ТВ открывает Steam Big Picture   •   × сворачивает в трей".into(),
+                status: "ТВ   /   4K • 120 Гц   /   Steam Big Picture".into(),
                 session: session::Worker::new(),
                 exit: false,
                 icon,

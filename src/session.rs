@@ -165,6 +165,8 @@ struct Session {
     was_big: bool,
     known: HashSet<usize>,
     attempts: std::collections::HashMap<usize, crate::focus::Attempt>,
+    signal: Option<crate::display::Signal>,
+    corrected: bool,
     next: Instant,
     returning: Option<Instant>,
     pass: u8,
@@ -192,6 +194,8 @@ impl Session {
                 .map(|w| w.h as usize)
                 .collect(),
             attempts: Default::default(),
+            signal: None,
+            corrected: false,
             next: Instant::now(),
             returning: None,
             pass: 0,
@@ -256,6 +260,18 @@ impl Session {
             return false;
         }
         self.next = now + Duration::from_millis(450);
+        if let Ok(layout) = crate::display::active() {
+            let signal = layout.signal();
+            if signal != self.signal {
+                log(&format!("INFO TV mode changed: {signal:?}"));
+                self.signal = signal;
+            } else if !self.corrected && signal.is_some_and(crate::display::Signal::too_fast) {
+                self.corrected = true;
+                if let Err(e) = crate::display::correct_high_rate() {
+                    log(&format!("WARN 120 Hz retry failed: {e}"))
+                }
+            }
+        }
         let list = windows();
         self.known
             .retain(|h| list.iter().any(|w| w.h as usize == *h));

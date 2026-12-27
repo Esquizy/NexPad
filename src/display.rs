@@ -47,6 +47,25 @@ fn name(p: &Path) -> String {
             .into()
     }
 }
+static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub fn apply_tv(target: &Layout) -> Result<(), String> {
+    let _guard = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    target.set(true)?;
+    crate::log(&format!(
+        "INFO TV after switch {:?}",
+        active().ok().and_then(|l| l.signal())
+    ));
+    Ok(())
+}
+pub fn correct_high_rate() -> Result<(), String> {
+    let _guard = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    // Recheck under the same lock as the emergency return. Never reactivate an inactive TV.
+    if active()?.signal().is_some_and(Signal::too_fast) {
+        plan(true)?.set(true)?;
+        crate::log("INFO requested TV 120 Hz again after game mode change")
+    }
+    Ok(())
+}
 static PC: std::sync::Mutex<Option<Layout>> = std::sync::Mutex::new(None);
 pub fn remember(layout: Layout) {
     if let Ok(mut saved) = PC.lock() {
@@ -54,6 +73,7 @@ pub fn remember(layout: Layout) {
     }
 }
 pub fn restore_pc() -> Result<(), String> {
+    let _guard = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
     let saved = PC.lock().ok().and_then(|s| s.clone());
     if let Some(layout) = saved {
         if layout.set(false).and_then(|_| layout.set(true)).is_ok() {
@@ -126,6 +146,17 @@ pub fn plan(tv: bool) -> Result<Layout, String> {
     if selected.len() != if tv { 1 } else { 2 } {
         return Err("Проверьте подключение TV-Station и двух LG ULTRAGEAR".into());
     }
+    if tv {
+        let p = selected[0];
+        for (n, d) in [(120, 1), (120000, 1001), (119880, 1000)] {
+            let l = tv_layout(p, n, d);
+            if l.set(false).is_ok() {
+                crate::log(&format!("INFO Windows validated TV 3840x2160 {n}/{d} Hz"));
+                return Ok(l);
+            }
+        }
+        return Err("Windows не приняла 4K 120 Гц. Экраны оставлены без изменений.".into());
+    }
     let l = Layout(selected, vec![]);
     l.set(false)?;
     Ok(l)
@@ -144,4 +175,89 @@ impl Layout {
         let pc = Layout(p, self.1.clone());
         pc.set(false).ok().map(|_| pc)
     }
+}
+
+// Supply the desktop size and refresh rate together. Leave target timings
+// to the driver, without allowing it to substitute the preferred 144 Hz.
+fn tv_layout(mut p: Path, n: u32, d: u32) -> Layout {
+    p.sourceInfo.Anonymous.modeInfoIdx = 0;
+    p.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+        Numerator: n,
+        Denominator: d,
+    };
+    p.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+    p.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+    let mut m: DISPLAYCONFIG_MODE_INFO = unsafe { zeroed() };
+    m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+    m.id = p.sourceInfo.id;
+    m.adapterId = p.sourceInfo.adapterId;
+    m.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+        width: 3840,
+        height: 2160,
+        pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+        position: windows_sys::Win32::Foundation::POINTL { x: 0, y: 0 },
+    };
+    Layout(vec![p], vec![m])
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Signal {
+    width: u32,
+    height: u32,
+    millihz: u32,
+}
+impl Signal {
+    pub fn too_fast(self) -> bool {
+        self.width == 3840 && self.height == 2160 && self.millihz > 121000
+    }
+    pub fn stable(self) -> bool {
+        self.width == 3840 && self.height == 2160 && (119500..=120500).contains(&self.millihz)
+    }
+}
+impl Layout {
+    pub fn signal(&self) -> Option<Signal> {
+        if self.0.len() != 1 || name(&self.0[0]) != "TV-Station" {
+            return None;
+        }
+        let t = self.0[0].targetInfo;
+        let mode = self.1.get(unsafe { t.Anonymous.modeInfoIdx } as usize)?;
+        if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET {
+            return None;
+        }
+        let info = unsafe { mode.Anonymous.targetMode.targetVideoSignalInfo };
+        let f = info.vSyncFreq;
+        let millihz = (f.Numerator as u64 * 1000).checked_div(f.Denominator as u64)? as u32;
+        Some(Signal {
+            width: info.activeSize.cx,
+            height: info.activeSize.cy,
+            millihz,
+        })
+    }
+}
+#[test]
+fn accepts_120_family_only() {
+    for (hz, valid) in [
+        (119880, true),
+        (120000, true),
+        (144050, false),
+        (60000, false),
+    ] {
+        assert_eq!(
+            Signal {
+                width: 3840,
+                height: 2160,
+                millihz: hz
+            }
+            .stable(),
+            valid
+        )
+    }
+}
+#[test]
+#[ignore = "Validate timings without applying them"]
+fn tv_refresh_validation() {
+    let l = plan(true).unwrap();
+    let f = l.0[0].targetInfo.refreshRate;
+    println!("Validated {}/{}", f.Numerator, f.Denominator);
+    assert!((119.5..=120.5).contains(&(f.Numerator as f64 / f.Denominator as f64)));
+    assert_eq!(unsafe { l.1[0].Anonymous.sourceMode.width }, 3840);
 }
