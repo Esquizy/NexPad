@@ -40,7 +40,7 @@ pub fn label(mask: u32, ps: bool) -> String {
 pub enum Msg {
     Info(String, bool, Option<u8>),
     Progress(f32),
-    Open,
+    Open(Option<crate::shell::PreviousWindow>),
     Key(u32),
     Raw(u32),
     Disconnected,
@@ -271,7 +271,7 @@ impl Input {
         let elapsed = self.hold.sample(s.keys, want, delay, now)?;
         if elapsed >= 1. {
             self.pending = Some(now);
-            return Some(Msg::Open);
+            return Some(Msg::Open(None));
         }
         Some(Msg::Progress(elapsed))
     }
@@ -388,9 +388,10 @@ pub fn listen(want: u32, delay: u32) -> Pad {
                         break;
                     }
                 }
-                if let Some(msg) = input.sample(sample, want, delay, now) {
-                    let open = matches!(msg, Msg::Open);
-                    if open {
+                if let Some(mut msg) = input.sample(sample, want, delay, now) {
+                    let open = matches!(msg, Msg::Open(_));
+                    if let Msg::Open(ref mut previous) = msg {
+                        *previous = crate::shell::previous_window();
                         log(&format!(
                             "INFO shortcut recognized via {}",
                             sample.source.backend()
@@ -464,7 +465,7 @@ mod tests {
             input.sample(pad(0, mask), chord, 20, t + Duration::from_millis(ms))
         };
         assert!(matches!(poll(&mut input, chord, 0), Some(Msg::Progress(_))));
-        assert!(matches!(poll(&mut input, chord, 2000), Some(Msg::Open)));
+        assert!(matches!(poll(&mut input, chord, 2000), Some(Msg::Open(_))));
         assert!(poll(&mut input, chord, 2010).is_none());
         input.menu(true);
         assert!(poll(&mut input, chord, 2100).is_none());
@@ -484,7 +485,7 @@ mod tests {
         ));
         assert!(matches!(
             poll(&mut input, chord | trigger, 5400),
-            Some(Msg::Open)
+            Some(Msg::Open(_))
         ));
         input.menu(true);
         poll(&mut input, trigger, 5600);

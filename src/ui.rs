@@ -587,7 +587,7 @@ impl App {
             heading(u, "Режимы экрана");
             u.with_layout(Layout::right_to_left(Align::Center), |u| {
                 if u.button("Быстрое меню").clicked() {
-                    self.open_menu(c)
+                    self.open_menu(c, menu::Origin::Launcher)
                 }
             });
         });
@@ -617,7 +617,7 @@ impl App {
             });
         }
         if let Some(i) = switch {
-            self.switch(i)
+            self.switch(c, i)
         }
         u.add_space(4.);
         u.horizontal_wrapped(|u| {
@@ -747,7 +747,7 @@ impl App {
             }
             u.horizontal_wrapped(|u| {
                 if action(u, "Открыть меню") {
-                    self.open_menu(c)
+                    self.open_menu(c, menu::Origin::Launcher)
                 }
                 if u.button("Сбросить").clicked() {
                     self.cfg.chord = 240;

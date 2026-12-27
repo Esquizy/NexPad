@@ -12,12 +12,72 @@ enum Row {
     Pick(usize),
     Back,
 }
-pub struct Menu {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Launcher,
+    Controller(Option<shell::PreviousWindow>),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Dismiss,
+    Switch,
+    ShowLauncher,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination {
+    Launcher,
+    Tray(Option<shell::PreviousWindow>),
+}
+impl Origin {
+    fn destination(self, why: Exit) -> Destination {
+        match (self, why) {
+            (_, Exit::ShowLauncher) | (Origin::Launcher, Exit::Dismiss) => Destination::Launcher,
+            // A new profile can launch Steam or restore the desktop. Do not
+            // reactivate the app that was focused before switching displays.
+            (_, Exit::Switch) => Destination::Tray(None),
+            (Origin::Controller(previous), Exit::Dismiss) => Destination::Tray(previous),
+        }
+    }
+}
+
+// Store logical window coordinates independently of the overlay zoom and
+// retain them across any number of consecutive menu calls from the tray.
+#[derive(Clone, Copy)]
+pub struct MainWindow {
     rect: Rect,
-    zoom: f32,
-    max: bool,
-    focus: usize,
-    hidden: bool,
+    maximized: bool,
+}
+impl MainWindow {
+    fn snapshot(c: &Context, saved: Option<[f32; 4]>) -> Self {
+        let scale = c.zoom_factor();
+        let maximized = c.input(|i| i.viewport().maximized.unwrap_or(false));
+        let rect = if let Some([x, y, w, h]) = saved {
+            Rect::from_min_size(pos2(x, y), vec2(w, h))
+        } else {
+            let r = c.input(|i| i.viewport().outer_rect.unwrap_or_else(|| i.screen_rect()));
+            Rect::from_min_size((r.min.to_vec2() * scale).to_pos2(), r.size() * scale)
+        };
+        Self { rect, maximized }
+    }
+    fn restore(self, c: &Context) {
+        let zoom = c.zoom_factor();
+        let mut origin = self.rect.min.to_vec2() / zoom;
+        let px = c.pixels_per_point();
+        if !shell::available_window(origin.x * px + 48., origin.y * px + 22.) {
+            origin = vec2(38., 38.)
+        }
+        c.send_viewport_cmd(V::InnerSize(self.rect.size() / zoom));
+        c.send_viewport_cmd(V::OuterPosition(origin.to_pos2()));
+        if self.maximized {
+            c.send_viewport_cmd(V::Maximized(true))
+        }
+    }
+}
+
+pub struct Menu {
+    window: MainWindow,
+    origin: Origin,
     selected: usize,
     picker: Option<bool>,
     save: bool,
@@ -25,18 +85,16 @@ pub struct Menu {
     placement: Option<Instant>,
 }
 impl App {
-    pub fn open_menu(&mut self, c: &Context) {
+    pub fn open_menu(&mut self, c: &Context, origin: Origin) {
         if self.menu.is_some() {
             return;
         }
+        let window = self
+            .parked
+            .take()
+            .unwrap_or_else(|| MainWindow::snapshot(c, self.cfg.geometry));
         self.scan();
         let z = c.zoom_factor();
-        let (rect, max) = c.input(|i| {
-            (
-                i.viewport().outer_rect.unwrap_or_else(|| i.screen_rect()),
-                i.viewport().maximized.unwrap_or(false),
-            )
-        });
         let selected = self
             .active_index()
             .and_then(|i| {
@@ -48,13 +106,9 @@ impl App {
                     .position(|(j, _)| i == j)
             })
             .unwrap_or_default();
-        let focus = shell::foreground();
         self.menu = Some(Menu {
-            rect,
-            zoom: z,
-            max,
-            focus,
-            hidden: self.hidden,
+            window,
+            origin,
             selected,
             picker: None,
             save: false,
@@ -98,34 +152,44 @@ impl App {
         }
         c.set_zoom_factor(zoom);
         shell::activate();
-        log("INFO quick menu opened")
+        log(if origin == Origin::Launcher {
+            "INFO quick menu opened from launcher"
+        } else {
+            "INFO quick menu opened from gamepad"
+        })
     }
     pub fn close_menu(&mut self, c: &Context) {
+        self.leave_menu(c, Exit::Dismiss)
+    }
+
+    pub fn leave_menu(&mut self, c: &Context, why: Exit) {
         let Some(m) = self.menu.take() else { return };
-        self.resume_after = Some(Instant::now() + Duration::from_millis(650));
-        OVERLAY.store(false, Ordering::Release);
+        let destination = m.origin.destination(why);
         let _ = self.pad.tx.send(pad::Cmd::Menu(false));
-        let k = m.zoom / c.zoom_factor();
-        let mut origin = m.rect.min.to_vec2() * k;
-        let px = c.pixels_per_point();
-        if !shell::available_window(origin.x * px + 48., origin.y * px + 22.) {
-            origin = vec2(38., 38.);
+        c.send_viewport_cmd(V::WindowLevel(WindowLevel::Normal));
+        c.set_zoom_factor(self.cfg.scale as f32 / 100.);
+        self.parked = Some(m.window);
+        match destination {
+            Destination::Launcher => self.restore_launcher(c),
+            Destination::Tray(previous) => {
+                // Never resize, unmaximize or draw the launcher on this path.
+                shell::dismiss_overlay(previous);
+                self.hide(c);
+            }
         }
-        shell::return_focus(m.focus);
-        for cmd in [
-            V::WindowLevel(WindowLevel::Normal),
-            V::InnerSize(m.rect.size() * k),
-            V::OuterPosition(origin.to_pos2()),
-            V::Maximized(m.max),
-        ] {
-            c.send_viewport_cmd(cmd)
+        OVERLAY.store(false, Ordering::Release);
+        log(&format!(
+            "INFO quick menu closed reason={why:?} tray={}",
+            self.hidden
+        ))
+    }
+
+    pub fn restore_launcher(&mut self, c: &Context) {
+        self.hidden = false;
+        if let Some(window) = self.parked.take() {
+            self.resume_after = Some(Instant::now() + Duration::from_millis(650));
+            window.restore(c);
         }
-        c.set_zoom_factor(m.zoom);
-        self.hidden = m.hidden;
-        if self.hidden {
-            self.hide(c)
-        }
-        log("INFO quick menu closed")
     }
     fn menu_rows(&self) -> Vec<(Row, String)> {
         let m = self.menu.as_ref().unwrap();
@@ -261,12 +325,7 @@ impl App {
             return;
         }
         match row {
-            Row::Profile(i) => {
-                self.switch(i);
-                if !self.notice.as_ref().is_some_and(|n| n.1) {
-                    self.close_menu(c)
-                }
-            }
+            Row::Profile(i) => self.switch(c, i),
             Row::Close => self.close_menu(c),
             Row::Back => {
                 let mic = m.picker.take().unwrap();
@@ -447,4 +506,44 @@ impl App {
 }
 fn rows_offset(cfg: &Config, mic: bool) -> usize {
     cfg.profiles.iter().filter(|p| !p.hidden).count() + mic as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closing_a_controller_menu_never_unhides_the_launcher() {
+        assert_eq!(
+            Origin::Controller(None).destination(Exit::Dismiss),
+            Destination::Tray(None)
+        );
+        assert_eq!(
+            Origin::Controller(None).destination(Exit::ShowLauncher),
+            Destination::Launcher
+        );
+        assert_eq!(
+            Origin::Launcher.destination(Exit::Dismiss),
+            Destination::Launcher
+        );
+    }
+    #[test]
+    fn changing_profiles_does_not_restore_the_previous_foreground() {
+        for source in [Origin::Controller(None), Origin::Launcher] {
+            assert_eq!(source.destination(Exit::Switch), Destination::Tray(None))
+        }
+    }
+    #[test]
+    fn launcher_size_is_not_taken_from_the_overlay() {
+        let ctx = Context::default();
+        let saved = Some([100., 110., 910., 670.]);
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 635.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |c| {
+            let main = MainWindow::snapshot(c, saved);
+            assert_eq!(main.rect.min, pos2(100., 110.));
+            assert_eq!(main.rect.size(), vec2(910., 670.));
+        });
+    }
 }

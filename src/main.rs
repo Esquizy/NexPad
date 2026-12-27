@@ -94,7 +94,8 @@ struct App {
     tray: Receiver<bool>,
     exit: bool,
     hidden: bool,
-    opening: bool,
+    opening: Option<menu::Origin>,
+    parked: Option<menu::MainWindow>,
     init: bool,
     icon: TextureHandle,
     tab: usize,
@@ -202,7 +203,7 @@ impl App {
             }
         }
     }
-    fn switch(&mut self, i: usize) {
+    fn switch(&mut self, c: &Context, i: usize) {
         let p = self.cfg.profiles[i].clone();
         log(&format!(
             "INFO switching profile {i} screens={}",
@@ -234,6 +235,7 @@ impl App {
             self.say(e, true);
             return;
         }
+        self.leave_menu(c, menu::Exit::Switch);
         self.finish(i, false);
     }
     fn finish(&mut self, i: usize, rescue: bool) {
@@ -332,19 +334,16 @@ impl App {
                 self.checks = Some(updates::check())
             }
         }
-        if self.opening {
-            self.opening = false;
-            self.open_menu(c);
+        if let Some(origin) = self.opening.take() {
+            self.open_menu(c, origin);
         }
         while let Ok(show) = self.tray.try_recv() {
             if !show {
                 self.exit = true;
                 break;
             }
-            if self.menu.is_some() {
-                self.close_menu(c)
-            }
-            self.hidden = false;
+            self.leave_menu(c, menu::Exit::ShowLauncher);
+            self.restore_launcher(c);
             c.send_viewport_cmd(V::Visible(true));
             c.send_viewport_cmd(V::Minimized(false));
             c.send_viewport_cmd(V::Focus);
@@ -352,7 +351,7 @@ impl App {
         }
         match shell::RESCUE.swap(0, Ordering::AcqRel) {
             1 => {
-                self.close_menu(c);
+                self.leave_menu(c, menu::Exit::Switch);
                 self.finish(0, true);
                 if self.hidden {
                     self.hide(c)
@@ -377,9 +376,9 @@ impl App {
                     let _ = self.pad.tx.send(pad::Cmd::Record(false));
                 }
                 pad::Msg::Progress(f) => self.progress = f,
-                pad::Msg::Open => {
+                pad::Msg::Open(previous) => {
                     self.progress = 0.;
-                    self.open_menu(c)
+                    self.open_menu(c, menu::Origin::Controller(previous))
                 }
                 pad::Msg::Key(key) => self.nav(c, key),
                 pad::Msg::Raw(mask) => {
@@ -526,7 +525,7 @@ fn main() -> eframe::Result<()> {
     let (tx, rx) = channel();
     let h = shell::tray(tx);
     let pad = pad::listen(cfg.chord, cfg.hold);
-    let mut opening = false;
+    let mut opening = None;
     let mut pad_name = String::new();
     let mut ps = false;
     let mut battery = None;
@@ -542,7 +541,7 @@ fn main() -> eframe::Result<()> {
             }
             while let Ok(m) = pad.rx.try_recv() {
                 match m {
-                    pad::Msg::Open => opening = true,
+                    pad::Msg::Open(previous) => opening = Some(menu::Origin::Controller(previous)),
                     pad::Msg::Info(n, p, b) => {
                         pad_name = n;
                         ps = p;
@@ -552,7 +551,7 @@ fn main() -> eframe::Result<()> {
                     _ => {}
                 }
             }
-            if opening {
+            if opening.is_some() {
                 break;
             }
         }
@@ -620,7 +619,8 @@ fn main() -> eframe::Result<()> {
                 progress: 0.,
                 tray: rx,
                 exit: false,
-                hidden: opening,
+                hidden: opening.is_some(),
+                parked: None,
                 opening,
                 init: false,
                 icon,

@@ -591,7 +591,7 @@ impl App {
         });
         u.horizontal_wrapped(|u| {
             if action(u, "Включить режим") {
-                self.switch(i)
+                self.switch(u.ctx(), i)
             }
             if u.button("К режимам").clicked() {
                 self.tab = 0

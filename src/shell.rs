@@ -341,15 +341,76 @@ pub fn activate() {
         }
     }
 }
-pub fn return_focus(h: usize) {
+// Capture the original foreground owner before the input thread wakes the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviousWindow {
+    handle: usize,
+    pid: u32,
+}
+pub fn previous_window() -> Option<PreviousWindow> {
     unsafe {
-        if h != 0 && is_foreground() && IsWindow(h as _) != 0 {
-            SetForegroundWindow(h as _);
+        let h = GetForegroundWindow();
+        let mut pid = 0;
+        if h.is_null() || GetWindowThreadProcessId(h, &mut pid) == 0 || pid == std::process::id() {
+            return None;
         }
+        Some(PreviousWindow {
+            handle: h as usize,
+            pid,
+        })
     }
 }
-pub fn foreground() -> usize {
-    unsafe { GetForegroundWindow() as usize }
+fn valid_target(saved: u32, current: u32, visible: bool, minimized: bool, our_focus: bool) -> bool {
+    saved != 0 && saved == current && visible && !minimized && our_focus
+}
+// Hide on the UI thread before queued viewport commands can expose the launcher.
+pub fn dismiss_overlay(previous: Option<PreviousWindow>) {
+    unsafe {
+        let h = main_hwnd();
+        if h.is_null() {
+            return;
+        }
+        let mut restored = false;
+        if let Some(target) = previous {
+            let other = target.handle as HWND;
+            let mut pid = 0;
+            GetWindowThreadProcessId(other, &mut pid);
+            if valid_target(
+                target.pid,
+                pid,
+                IsWindowVisible(other) != 0,
+                IsIconic(other) != 0,
+                GetForegroundWindow() == h,
+            ) {
+                restored = SetForegroundWindow(other) != 0;
+            }
+        }
+        SetWindowPos(
+            h,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+        if IsWindowVisible(h) != 0 {
+            ShowWindow(h, SW_HIDE);
+        }
+        crate::log(&format!(
+            "INFO overlay dismissed hidden={} previous={} restored={restored}",
+            IsWindowVisible(h) == 0,
+            previous.is_some()
+        ));
+    }
+}
+#[test]
+fn focus_only_returns_to_the_original_window() {
+    assert!(valid_target(12, 12, true, false, true));
+    assert!(!valid_target(12, 13, true, false, true));
+    assert!(!valid_target(12, 12, false, false, true));
+    assert!(!valid_target(12, 12, true, true, true));
+    assert!(!valid_target(12, 12, true, false, false));
 }
 pub fn steam_running() -> bool {
     use winreg::{enums::*, RegKey};
