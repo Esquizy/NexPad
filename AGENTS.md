@@ -1,0 +1,2 @@
+# NexPad
+Windows x64, Rust. Read README.md and TASKS.md when present. Use feature branches from dev, pull requests into dev, promote tested builds to main. Coordinate overlapping edits. Never overwrite another contributor's changes. Run cargo fmt, cargo test --locked and cargo build --release --locked. Validate displays without applying them in tests. No real device changes or startup registration during automated tests. Keep the graphite and lavender theme shared across controls. Update docs and changelog with changes. Never commit user settings, credentials or binaries.
