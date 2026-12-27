@@ -63,11 +63,21 @@ unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> i32 {
     if IsWindowVisible(h) == 0 || GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW as i32 != 0 {
         return 1;
     }
-    let mut text = [0; 256];
-    let n = GetWindowTextW(h, text.as_mut_ptr(), 256);
+    // Never synchronously query captions owned by the UI waiting for us.
+    let mut owner = 0;
+    GetWindowThreadProcessId(h, &mut owner);
+    if owner == std::process::id() {
+        return 1;
+    }
     let path = path(h);
     if steam(&path) || game(&path) {
-        let title = String::from_utf16_lossy(&text[..n as usize]);
+        let title = if steam(&path) {
+            let mut text = [0; 256];
+            let n = GetWindowTextW(h, text.as_mut_ptr(), 256);
+            String::from_utf16_lossy(&text[..n as usize])
+        } else {
+            String::new()
+        };
         (*(l as *mut Vec<Window>)).push(Window { h, title, path });
     }
     1
@@ -337,4 +347,35 @@ fn inspect_steam() {
         main_window(&ws).and_then(placement).is_some(),
         ws.iter().any(big)
     );
+}
+
+// The UI waits for capture without pumping messages. GetWindowTextW on
+// our own visible window would synchronously send WM_GETTEXT to that UI.
+#[test]
+#[ignore = "requires an interactive desktop"]
+fn capture_with_blocked_window_owner() {
+    unsafe {
+        let h = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            wide("STATIC").as_ptr(),
+            wide("NexPad test").as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            -30000,
+            -30000,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!h.is_null());
+        let w = Worker::new();
+        let start = Instant::now();
+        let result = w.capture();
+        println!("Capture took {:?}", start.elapsed());
+        DestroyWindow(h);
+        result.unwrap();
+        w.cancel();
+    }
 }
