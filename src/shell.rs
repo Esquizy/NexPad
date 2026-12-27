@@ -71,7 +71,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         crate::log("INFO emergency monitors requested");
         let mut result = Err(String::new());
         for _ in 0..3 {
-            result = crate::display::plan(false).and_then(|l| l.set(true));
+            result = crate::display::restore_pc();
             if result.is_ok() {
                 break;
             }

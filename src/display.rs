@@ -1,6 +1,7 @@
 use std::mem::{size_of_val, zeroed};
 use windows_sys::Win32::Devices::Display::*;
 type Path = DISPLAYCONFIG_PATH_INFO;
+#[derive(Clone)]
 pub struct Layout(Vec<Path>, Vec<DISPLAYCONFIG_MODE_INFO>);
 fn check(e: u32) -> Result<(), String> {
     if e == 0 {
@@ -46,6 +47,27 @@ fn name(p: &Path) -> String {
             .into()
     }
 }
+static PC: std::sync::Mutex<Option<Layout>> = std::sync::Mutex::new(None);
+pub fn remember(layout: Layout) {
+    if let Ok(mut saved) = PC.lock() {
+        *saved = Some(layout)
+    }
+}
+pub fn restore_pc() -> Result<(), String> {
+    let saved = PC.lock().ok().and_then(|s| s.clone());
+    if let Some(layout) = saved {
+        if layout.set(false).and_then(|_| layout.set(true)).is_ok() {
+            crate::log("INFO restored exact LG source IDs, positions and modes");
+            return Ok(());
+        }
+        crate::log("WARN stored display modes rejected")
+    }
+    if let Some(current) = active().ok().and_then(|l| l.monitors()) {
+        return current.set(true);
+    }
+    crate::log("WARN no matching layout; selecting connected LG displays");
+    plan(false)?.set(true)
+}
 pub fn active() -> Result<Layout, String> {
     query(QDC_ONLY_ACTIVE_PATHS)
 }
@@ -56,7 +78,11 @@ impl Layout {
     pub fn set(&self, apply: bool) -> Result<(), String> {
         unsafe {
             let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                | SDC_ALLOW_CHANGES
+                | if self.1.is_empty() {
+                    SDC_ALLOW_CHANGES
+                } else {
+                    0
+                }
                 | if apply { SDC_APPLY } else { SDC_VALIDATE };
             check(SetDisplayConfig(
                 self.0.len() as _,

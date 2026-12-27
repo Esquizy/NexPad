@@ -24,7 +24,7 @@ struct App {
     startup: bool,
     active: Option<usize>,
     status: String,
-    pc: Option<display::Layout>,
+    session: Option<session::Session>,
     exit: bool,
     initial: Option<usize>,
     hdmi_attempts: u8,
@@ -47,7 +47,7 @@ impl App {
         let old = display::active()?;
         log(&format!("INFO active screens={}", old.names().len()));
         if let Some(pc) = old.monitors() {
-            self.pc = Some(pc);
+            display::remember(pc);
             if i != 0 {
                 if let Ok(id) = audio::current() {
                     if audio::find("TV-Station").ok() != Some(id.clone()) {
@@ -56,7 +56,13 @@ impl App {
                 }
             }
         }
-        let target = display::plan(i != 0)?;
+        if i == 0 {
+            if old.names() != ["LG ULTRAGEAR", "LG ULTRAGEAR"] {
+                display::restore_pc()?
+            }
+            return self.finish(i);
+        }
+        let target = display::plan(true)?;
         let mut names = old.names();
         names.sort();
         let mut wanted = target.names();
@@ -64,14 +70,27 @@ impl App {
         if names == wanted {
             return self.finish(i);
         }
-        if i != 0 || !self.pc.as_ref().is_some_and(|l| l.set(true).is_ok()) {
-            target.set(true)?
+        let captured = if self.session.as_ref().is_none_or(|s| s.returning()) {
+            Some(session::Session::capture())
+        } else {
+            None
+        };
+        target.set(true)?;
+        if let Some(s) = captured {
+            self.session = Some(s)
         }
         log("INFO display applied");
         self.finish(i)
     }
     fn finish(&mut self, i: usize) -> Result<(), String> {
         self.active = Some(i);
+        if i == 0 {
+            if let Some(s) = self.session.as_mut() {
+                s.restore()
+            }
+        } else if self.session.is_none() {
+            self.session = Some(session::Session::capture())
+        }
         let out = match i {
             0 => fs::read_to_string(file("audio")).ok(),
             1 => audio::find("DP-HS-1015").ok(),
@@ -189,11 +208,16 @@ impl eframe::App for App {
             1 => {
                 self.record = None;
                 self.hdmi_attempts = 0;
-                self.active = Some(0);
+                if let Err(e) = self.finish(0) {
+                    log(&e)
+                }
                 self.status = "Аварийный возврат на мониторы".into()
             }
             2 => self.status = "Ошибка возврата на мониторы. См. логи".into(),
             _ => {}
+        }
+        if self.session.as_mut().is_some_and(|s| s.tick()) {
+            self.session = None
         }
         if self.hdmi_attempts > 0 && self.active == Some(2) {
             self.hdmi_attempts -= 1;
@@ -442,7 +466,7 @@ fn main() -> eframe::Result {
                 startup,
                 active: None,
                 status: "ТВ открывает Steam Big Picture   •   × сворачивает в трей".into(),
-                pc: None,
+                session: None,
                 exit: false,
                 icon,
             }))
@@ -489,3 +513,5 @@ mod tests {
         }
     }
 }
+mod desktop;
+mod session;
