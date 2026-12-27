@@ -1,2 +1,11 @@
-# NexPad
-Windows x64, Rust. Read README.md and TASKS.md when present. Use feature branches from dev, pull requests into dev, promote tested builds to main. Coordinate overlapping edits. Never overwrite another contributor's changes. Run cargo fmt, cargo test --locked and cargo build --release --locked. Validate displays without applying them in tests. No real device changes or startup registration during automated tests. Keep the graphite and lavender theme shared across controls. Update docs and changelog with changes. Never commit user settings, credentials or binaries.
+# Работа над NexPad
+
+Перед изменениями прочитайте README.md и TASKS.md. Приложение написано на Rust для Windows x64. Интерфейс на русском языке. Сохраняйте единую тему, скруглённые элементы и поддержку изменения размера.
+
+- Начинайте работу от актуальной dev в отдельной ветке. Для совместной работы используйте pull request в dev. Если владелец поручил опубликовать сборку напрямую в dev, допустимо продвижение через fast-forward после сверки удалённой ветки. Согласуйте пересекающиеся изменения. Сохраняйте чужие правки. В main переносите только протестированную версию по решению владельца.
+- Каждую готовую тестовую сборку публикуйте в GitHub в ветке dev. Сверяйте удалённый коммит и результат GitHub Actions. Проверьте, что у соответствующего предварительного выпуска есть NexPad.exe. Повторные компиляции при отладке не являются отдельными выпусками.
+- Для каждой сборки обновляйте CHANGELOG.md, отмечайте проверки и известные ограничения в TASKS.md, поддерживайте README.md в актуальном состоянии. При изменении версии синхронизируйте Cargo.toml и Cargo.lock. Запускайте cargo fmt, cargo test --locked и cargo build --release --locked. За автоматическую сборку отвечает .github/workflows/windows.yml.
+- В автоматических тестах проверяйте конфигурации дисплеев через SDC_VALIDATE. Не меняйте реальные устройства, окна игр, файлы игр или автозапуск. Проверки с локальными устройствами помечайте ignore.
+- Сохраняйте независимый Ctrl + Alt + F8. Не добавляйте подтверждения или таймер возврата при обычной смене режима.
+- Поставка одним EXE, без внешних утилит и драйверов. Сеть только для обновлений. Не привязывайте код, примеры и тесты к моделям или идентификаторам конкретного компьютера.
+- Не публикуйте локальные профили, журналы, персональные данные, токены, EXE или резервные копии в Git. Бинарные файлы выпускаются через GitHub Releases.

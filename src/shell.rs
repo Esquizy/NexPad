@@ -1,7 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::{
-    os::windows::process::CommandExt,
-    process::Command,
     ptr::*,
     sync::{mpsc::Sender, OnceLock},
 };
@@ -169,37 +167,265 @@ pub fn close(h: usize) {
         }
     }
 }
-pub fn ps(script: &str, h: usize) -> Result<(), String> {
-    let mut c = Command::new(
-        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
-    );
-    c.args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(0x08000000)
-        .env("NP_EXE", std::env::current_exe().unwrap())
-        .env("NP_VERSION", env!("CARGO_PKG_VERSION"))
-        .env("NP_PID", std::process::id().to_string())
-        .env("NP_WINDOW", h.to_string());
-    if h != 0 {
-        c.spawn().map_err(|e| e.to_string())?;
-    } else if !c.status().map_err(|e| e.to_string())?.success() {
-        return Err("Windows не выполнила команду".into());
+
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub fn registered() -> bool {
+    use winreg::{enums::*, RegKey};
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(RUN)
+        .and_then(|k| k.get_value::<String, _>("NexPad"))
+        .is_ok()
+}
+pub fn startup(enable: bool) -> std::io::Result<()> {
+    use winreg::{enums::*, RegKey};
+    let key = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN)?.0;
+    if enable {
+        key.set_value(
+            "NexPad",
+            &format!("\"{}\" --tray", std::env::current_exe()?.display()),
+        )
+    } else if registered() {
+        key.delete_value("NexPad")
+    } else {
+        Ok(())
     }
-    Ok(())
 }
-pub fn startup(enable: bool) -> Result<(), String> {
-    ps(
-        if enable {
-            r#"$ErrorActionPreference='Stop';Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' NexPad ('"'+$env:NP_EXE+'" --tray')"#
+pub fn shortcut() -> windows::core::Result<()> {
+    use windows::{
+        core::{Interface, HSTRING},
+        Win32::{System::Com::*, UI::Shell::*},
+    };
+    unsafe {
+        let folder = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
+        let dir = std::path::PathBuf::from(folder.to_string().unwrap_or_default());
+        CoTaskMemFree(Some(folder.0.cast()));
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
+        link.SetPath(&HSTRING::from(exe.as_os_str()))?;
+        let persist: IPersistFile = link.cast()?;
+        let mut dest = dir.join("NexPad.lnk");
+        for i in 2..1000 {
+            if !dest.exists() {
+                break;
+            }
+            dest = dir.join(format!("NexPad ({i}).lnk"))
+        }
+        persist.Save(&HSTRING::from(dest.as_os_str()), true)
+    }
+}
+pub fn dialog(save: bool, diagnostic: bool) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    unsafe {
+        let mut o: OPENFILENAMEW = std::mem::zeroed();
+        let mut path = [0u16; 32768];
+        let default = wide(if diagnostic {
+            "NexPad-diagnostics.txt"
         } else {
-            r#"Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' NexPad -ErrorAction SilentlyContinue;exit 0"#
-        },
-        0,
-    )
+            "NexPad.json"
+        });
+        if save {
+            path[..default.len()].copy_from_slice(&default)
+        }
+        let filter = wide(if diagnostic {
+            "Отчёт\0*.txt\0"
+        } else {
+            "Настройки NexPad\0*.json\0"
+        });
+        let ext = wide(if diagnostic { "txt" } else { "json" });
+        o.lStructSize = std::mem::size_of_val(&o) as _;
+        o.hwndOwner = main_hwnd();
+        o.lpstrFilter = filter.as_ptr();
+        o.nFilterIndex = 1;
+        o.lpstrFile = path.as_mut_ptr();
+        o.nMaxFile = path.len() as _;
+        o.lpstrDefExt = ext.as_ptr();
+        o.Flags = OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            };
+        let ok = if save {
+            GetSaveFileNameW(&mut o)
+        } else {
+            GetOpenFileNameW(&mut o)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let path = std::path::PathBuf::from(String::from_utf16_lossy(
+            &path[..path.iter().position(|u| *u == 0)?],
+        ));
+        if !path
+            .extension()?
+            .to_str()?
+            .eq_ignore_ascii_case(if diagnostic { "txt" } else { "json" })
+        {
+            return None;
+        }
+        Some(path)
+    }
 }
-pub fn shortcut() -> Result<(), String> {
-    ps(
-        r#"$ErrorActionPreference='Stop';$s=(New-Object -ComObject WScript.Shell).CreateShortcut([IO.Path]::Combine([Environment]::GetFolderPath('Desktop'),'NexPad.lnk'));$s.TargetPath=$env:NP_EXE;$s.Save()"#,
-        0,
-    )
+pub fn main_hwnd() -> HWND {
+    unsafe {
+        let h = FindWindowW(null(), wide("NexPad").as_ptr());
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid == std::process::id() {
+            h
+        } else {
+            null_mut()
+        }
+    }
+}
+pub fn glass(on: bool) {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    unsafe {
+        let h = main_hwnd();
+        if !h.is_null() {
+            for (a, v) in [
+                (DWMWA_USE_IMMERSIVE_DARK_MODE, 1i32),
+                (DWMWA_WINDOW_CORNER_PREFERENCE, 2),
+                (
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    if on { DWMSBT_TRANSIENTWINDOW } else { 1 },
+                ),
+            ] {
+                DwmSetWindowAttribute(h, a as _, (&v as *const i32).cast(), 4);
+            }
+        }
+    }
+}
+pub fn open(s: &str) -> bool {
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            null(),
+            wide(s).as_ptr(),
+            null(),
+            null(),
+            SW_SHOW,
+        ) as usize
+            > 32
+    }
+}
+pub fn beep() {
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(MB_OK);
+    }
+}
+pub fn available_window(x: f32, y: f32) -> bool {
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        !MonitorFromPoint(
+            POINT {
+                x: x as i32,
+                y: y as i32,
+            },
+            MONITOR_DEFAULTTONULL,
+        )
+        .is_null()
+    }
+}
+pub fn is_foreground() -> bool {
+    unsafe { GetForegroundWindow() == main_hwnd() }
+}
+pub fn activate() {
+    unsafe {
+        let h = main_hwnd();
+        if !h.is_null() {
+            ShowWindowAsync(h, SW_SHOW);
+            SetForegroundWindow(h);
+        }
+    }
+}
+pub fn return_focus(h: usize) {
+    unsafe {
+        if h != 0 && is_foreground() && IsWindow(h as _) != 0 {
+            SetForegroundWindow(h as _);
+        }
+    }
+}
+pub fn foreground() -> usize {
+    unsafe { GetForegroundWindow() as usize }
+}
+pub fn steam_running() -> bool {
+    use winreg::{enums::*, RegKey};
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Valve\Steam\ActiveProcess")
+        .and_then(|k| k.get_value::<u32, _>("pid"))
+        .unwrap_or_default()
+        != 0
+}
+
+pub fn present() -> bool {
+    unsafe { !FindWindowW(wide(CLASS).as_ptr(), null()).is_null() }
+}
+pub fn size() -> (f32, f32) {
+    unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN) as f32,
+            GetSystemMetrics(SM_CYSCREEN) as f32,
+        )
+    }
+}
+
+// Called only on an explicit shortcut request. Make a covered, iconified or
+// tray window drawable before waiting for eframe to consume the menu event.
+pub fn wake_menu() {
+    unsafe {
+        let h = main_hwnd();
+        if h.is_null() {
+            return;
+        }
+        if IsIconic(h) != 0 {
+            ShowWindowAsync(h, SW_RESTORE);
+        }
+        SetWindowPos(
+            h,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+        );
+        windows_sys::Win32::Graphics::Gdi::InvalidateRect(h, null(), 0);
+    }
+}
+// Resolve the position again in physical pixels after the DPI transition.
+// Only adjust z-order for a menu explicitly opened by the user.
+pub fn place_menu() {
+    unsafe {
+        let h = main_hwnd();
+        if h.is_null() {
+            return;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(h, &mut rect) == 0 {
+            return;
+        }
+        let (w, hgt) = size();
+        let left = ((w as i32 - (rect.right - rect.left)) / 2).max(0);
+        let top = ((hgt as i32 - (rect.bottom - rect.top)) / 2).max(0);
+        let ok = SetWindowPos(
+            h,
+            HWND_TOPMOST,
+            left,
+            top,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSIZE,
+        );
+        crate::log(&format!(
+            "INFO menu frame visible={} positioned={} foreground={} primary={}x{}",
+            IsWindowVisible(h) != 0,
+            ok != 0,
+            is_foreground(),
+            w,
+            hgt
+        ));
+    }
 }

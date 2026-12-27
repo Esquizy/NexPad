@@ -4,3 +4,9 @@
 *.pdb
 .env
 
+*.bak
+*.part
+profiles*.json
+NexPad.json
+NexPad-diagnostics.txt
+*.log

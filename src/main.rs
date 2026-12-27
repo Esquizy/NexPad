@@ -1,433 +1,583 @@
 #![windows_subsystem = "windows"]
+mod audio;
+mod config;
+mod desktop;
+mod display;
 mod focus;
 mod journal;
-use journal::log;
-mod audio;
-mod display;
 mod pad;
+mod pad_native;
+mod session;
 mod shell;
-use eframe::egui::{ViewportCommand as V, *};
-use std::{fs, path::PathBuf, sync::mpsc::Receiver, time::Duration};
-const MODES: [&str; 3] = ["ПК", "ТВ + наушники", "ТВ + динамики"];
-const ACC: Color32 = Color32::from_rgb(192, 174, 255);
-const SOFT: Color32 = Color32::from_rgb(175, 177, 200);
+mod updates;
+use journal::log;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+pub static OVERLAY: AtomicBool = AtomicBool::new(false);
 fn file(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
         .join("NexPad")
         .join(name)
 }
+#[test]
+#[ignore = "Read-only inventory and driver validation"]
+fn inventory() {
+    unsafe {
+        windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 2);
+    }
+    let v = display::devices().unwrap();
+    let a = audio::list().unwrap();
+    let c = config::Config::detect(&v, &a);
+    println!(
+        "screens {} audio {} active {} mic {} chord {}",
+        v.len(),
+        a.len(),
+        a.iter().filter(|x| x.active).count(),
+        audio::read(true).is_some(),
+        c.chord
+    );
+    for p in &c.profiles {
+        println!(
+            "profile {} screens {:?} allowed {:?} audio {}",
+            p.icon,
+            p.screens.iter().map(|s| s.info()).collect::<Vec<_>>(),
+            display::plan(&p.screens).map(|_| ()),
+            !p.output.is_empty()
+        );
+    }
+    assert!(!v.is_empty());
+    assert!(display::active().unwrap().set(false).is_ok())
+}
+
+mod editor;
+mod menu;
+mod ui;
+use audio::Endpoint;
+use config::{Config, Profile};
+use display::{Device, Screen};
+use eframe::egui::{self, ViewportCommand as V, *};
+use std::sync::{
+    atomic::AtomicU32,
+    mpsc::{channel, Receiver},
+    Arc,
+};
+use updates::{Release, VERSION};
+type Answer<T> = Receiver<Result<T, String>>;
 struct App {
-    h: usize,
-    rx: Receiver<bool>,
-    pad: Receiver<String>,
-    hot: [String; 3],
-    record: Option<usize>,
-    startup: bool,
-    active: Option<usize>,
-    status: String,
+    cfg: Config,
+    saved: Config,
+    store: PathBuf,
+    dirty: Option<Instant>,
+    save_error: bool,
+    devices: Vec<Device>,
+    endpoints: Vec<Endpoint>,
+    live: Vec<Screen>,
+    current: [String; 2],
+    levels: [Option<(u8, bool)>; 2],
+    peak: f32,
     session: session::Worker,
+    router: audio::Router,
+    route: audio::Route,
+    original: Option<[String; 6]>,
+    active: Option<usize>,
+    steam_changed: bool,
+    pad: pad::Pad,
+    pad_name: String,
+    ps: bool,
+    battery: Option<u8>,
+    record: Option<u32>,
+    progress: f32,
+    tray: Receiver<bool>,
     exit: bool,
-    initial: Option<usize>,
-    hdmi_attempts: u8,
+    hidden: bool,
+    opening: bool,
+    init: bool,
     icon: TextureHandle,
+    tab: usize,
+    edit: usize,
+    setup: bool,
+    wizard: editor::Wizard,
+    menu: Option<menu::Menu>,
+    resume_after: Option<Instant>,
+    notice: Option<(String, bool, Instant)>,
+    last_scan: Instant,
+    last_levels: Instant,
+    startup: bool,
+    checks: Option<Answer<Vec<Release>>>,
+    install: Option<Answer<()>>,
+    download: Arc<AtomicU32>,
+    releases: Vec<Release>,
+    history: bool,
+}
+fn inventory_now() -> (Vec<Device>, Vec<Endpoint>, Vec<Screen>) {
+    (
+        display::devices().unwrap_or_default(),
+        audio::list().unwrap_or_default(),
+        display::active().map(|l| l.screens()).unwrap_or_default(),
+    )
 }
 impl App {
-    fn save(&mut self) {
-        if fs::write(
-            file("settings"),
-            format!("{}\n{}", self.startup, self.hot.join("\n")),
-        )
-        .is_err()
-        {
-            log("ERROR settings write");
-            self.status = "Не удалось сохранить настройки".into()
+    fn say(&mut self, s: impl Into<String>, error: bool) {
+        self.notice = Some((s.into(), error, Instant::now()));
+    }
+    fn result(&mut self, r: Result<(), String>, ok: &str) {
+        match r {
+            Ok(()) => self.say(ok, false),
+            Err(e) => {
+                log("WARN operation failed");
+                self.say(e, true)
+            }
         }
     }
-    fn start(&mut self, i: usize) -> Result<(), String> {
-        log(&format!("INFO profile requested {}", MODES[i]));
-        let old = display::active()?;
-        log(&format!("INFO active screens={}", old.names().len()));
-        if let Some(pc) = old.monitors() {
-            display::remember(pc);
-            if i != 0 {
-                if let Ok(id) = audio::current() {
-                    if audio::find("TV-Station").ok() != Some(id.clone()) {
-                        fs::write(file("audio"), id).ok();
+    fn ps(&self) -> bool {
+        self.cfg.pad_kind == 2 || self.cfg.pad_kind == 0 && self.ps
+    }
+    fn chord(&self) -> String {
+        pad::label(self.cfg.chord, self.ps())
+    }
+    fn persist(&mut self) {
+        self.dirty = None;
+        if self.cfg == self.saved && self.store.exists() {
+            return;
+        }
+        match self.cfg.save(&self.store) {
+            Ok(()) => {
+                self.saved = self.cfg.clone();
+                self.save_error = false;
+                log("INFO preferences saved");
+            }
+            Err(e) => {
+                if !self.save_error {
+                    log("WARN preferences not saved");
+                    self.say(format!("Настройки не сохранены. {e}"), true)
+                }
+                self.save_error = true;
+            }
+        }
+    }
+    fn sync(&mut self, old: &Config, c: &Context) {
+        if *old == self.cfg {
+            return;
+        }
+        if old.profiles[0].screens != self.cfg.profiles[0].screens
+            && display::plan(&self.cfg.profiles[0].screens).is_ok()
+        {
+            display::set_home(&self.cfg.profiles[0].screens)
+        }
+        if old.chord != self.cfg.chord || old.hold != self.cfg.hold {
+            let _ = self
+                .pad
+                .tx
+                .send(pad::Cmd::Config(self.cfg.chord, self.cfg.hold));
+        }
+        if old.glass != self.cfg.glass {
+            shell::glass(self.cfg.glass)
+        }
+        if old.scale != self.cfg.scale {
+            c.set_zoom_factor(self.cfg.scale as f32 / 100.)
+        }
+        self.dirty = Some(Instant::now());
+    }
+    fn scan(&mut self) {
+        let (d, a, l) = inventory_now();
+        if !d.is_empty() {
+            self.devices = d
+        }
+        self.endpoints = a;
+        self.live = l;
+        self.current = [audio::current(false), audio::current(true)];
+        self.last_scan = Instant::now()
+    }
+    fn remember(&mut self) {
+        if self.cfg.remember_volume {
+            let id = audio::current(false);
+            if !id.is_empty() {
+                if let Some((v, _)) = audio::read(false) {
+                    self.cfg.volumes.insert(id, v);
+                }
+            }
+        }
+    }
+    fn switch(&mut self, i: usize) {
+        let p = self.cfg.profiles[i].clone();
+        log(&format!(
+            "INFO switching profile {i} screens={}",
+            p.screens.len()
+        ));
+        if i != 0 && display::validate(&self.cfg.profiles[0].screens).is_err() {
+            self.say("Проверьте схему ПК для возврата", true);
+            return;
+        }
+        if let Err(e) = display::validate(&p.screens) {
+            self.say(e, true);
+            return;
+        }
+        let begin = i != 0 && self.original.is_none();
+        self.remember();
+        if begin {
+            if let Err(e) = self.session.capture() {
+                self.say(e, true);
+                return;
+            }
+            self.original = Some(audio::defaults());
+        }
+        if let Err(e) = display::apply(&p.screens, i == 0) {
+            if begin {
+                self.session.cancel();
+                self.original = None
+            }
+            log(&format!("ERROR switch failed {e}"));
+            self.say(e, true);
+            return;
+        }
+        self.finish(i, false);
+    }
+    fn finish(&mut self, i: usize, rescue: bool) {
+        let p = self.cfg.profiles[i].clone();
+        if i == 0 {
+            self.session.restore();
+            self.steam_changed = false
+        } else {
+            self.steam_changed |= p.steam != 0;
+            self.session.watch(session::Rules {
+                windows: self.cfg.restore_windows,
+                icons: self.cfg.restore_icons,
+                steam: self.cfg.restore_steam && self.steam_changed,
+                focus: p.focus,
+                protect: p.protect,
+                recover: self.cfg.recover,
+                screens: p.screens.clone(),
+                backup: p.backup_hz,
+                borderless: p.borderless,
+            });
+        }
+        self.active = Some(i);
+        let label = p
+            .screens
+            .first()
+            .and_then(|s| self.devices.iter().find(|d| d.id == s.id))
+            .map(|d| d.label.split(" · ").next().unwrap().to_string())
+            .unwrap_or_default();
+        self.route = audio::Route {
+            profile: p.clone(),
+            label,
+            communications: self.cfg.communications,
+            smooth: self.cfg.smooth,
+            restore: if i == 0 { self.original.take() } else { None },
+            volumes: if self.cfg.remember_volume {
+                self.cfg.volumes.clone()
+            } else {
+                Default::default()
+            },
+        };
+        let _ = self.router.tx.send((self.route.clone(), [true, true]));
+        self.scan();
+        log(&format!(
+            "INFO profile {i} applied, steam={} rescue={rescue}",
+            p.steam
+        ));
+        self.say(
+            if rescue {
+                "Возврат на ПК".into()
+            } else {
+                format!("Включён режим «{}»", p.name)
+            },
+            false,
+        );
+        if !rescue
+            && p.steam != 0
+            && !shell::open(if p.steam == 2 {
+                "steam://open/bigpicture"
+            } else {
+                "steam://open/main"
+            })
+        {
+            self.say("Не удалось открыть Steam. Проверьте установку.", true);
+            log("WARN Steam URI failed")
+        }
+        if self.cfg.feedback {
+            shell::beep()
+        }
+    }
+    fn active_index(&self) -> Option<usize> {
+        let same = |i: usize| {
+            self.cfg
+                .profiles
+                .get(i)
+                .is_some_and(|p| display::same(&p.screens, &self.live))
+        };
+        self.active.filter(|i| same(*i)).or_else(|| {
+            self.cfg
+                .profiles
+                .iter()
+                .enumerate()
+                .find(|(i, p)| same(*i) && (p.output.is_empty() || p.output == self.current[0]))
+                .map(|(i, _)| i)
+        })
+    }
+    fn hide(&mut self, c: &Context) {
+        self.persist();
+        self.hidden = true;
+        c.send_viewport_cmd(V::Visible(false))
+    }
+    fn poll(&mut self, c: &Context) {
+        if !self.init {
+            self.init = true;
+            shell::glass(self.cfg.glass);
+            if self.cfg.auto_update {
+                self.checks = Some(updates::check())
+            }
+        }
+        if self.opening {
+            self.opening = false;
+            self.open_menu(c);
+        }
+        while let Ok(show) = self.tray.try_recv() {
+            if !show {
+                self.exit = true;
+                break;
+            }
+            if self.menu.is_some() {
+                self.close_menu(c)
+            }
+            self.hidden = false;
+            c.send_viewport_cmd(V::Visible(true));
+            c.send_viewport_cmd(V::Minimized(false));
+            c.send_viewport_cmd(V::Focus);
+            shell::activate();
+        }
+        match shell::RESCUE.swap(0, Ordering::AcqRel) {
+            1 => {
+                self.close_menu(c);
+                self.finish(0, true);
+                if self.hidden {
+                    self.hide(c)
+                }
+            }
+            2 => self.say("Не удалось вернуть мониторы", true),
+            _ => {}
+        }
+        while let Ok(msg) = self.pad.rx.try_recv() {
+            match msg {
+                pad::Msg::Info(n, ps, b) => {
+                    self.pad_name = n;
+                    self.ps = ps;
+                    self.battery = b;
+                }
+                pad::Msg::Disconnected => {
+                    self.pad_name.clear();
+                    self.progress = 0.;
+                    self.battery = None;
+                    self.close_menu(c);
+                    self.record = None;
+                    let _ = self.pad.tx.send(pad::Cmd::Record(false));
+                }
+                pad::Msg::Progress(f) => self.progress = f,
+                pad::Msg::Open => {
+                    self.progress = 0.;
+                    self.open_menu(c)
+                }
+                pad::Msg::Key(key) => self.nav(c, key),
+                pad::Msg::Raw(mask) => {
+                    if let Some(m) = self.record.as_mut() {
+                        *m |= mask;
+                        if mask == 0 && *m != 0 {
+                            self.cfg.chord = *m;
+                            self.record = None;
+                            let _ = self.pad.tx.send(pad::Cmd::Record(false));
+                        }
                     }
                 }
             }
         }
-        if i == 0 {
-            if old.names() != ["LG ULTRAGEAR", "LG ULTRAGEAR"] {
-                display::restore_pc()?
-            }
-            return self.finish(i);
+        while let Ok(s) = self.router.rx.try_recv() {
+            self.say(s, true)
         }
-        let target = display::plan(true)?;
-        let mut names = old.names();
-        names.sort();
-        let mut wanted = target.names();
-        wanted.sort();
-        self.session.capture()?;
-        if names == wanted && old.signal().is_some_and(display::Signal::stable) {
-            return self.finish(i);
-        }
-        if let Err(e) = display::apply_tv(&target) {
-            self.session.cancel();
-            return Err(e);
-        }
-        log("INFO display applied");
-        self.finish(i)
-    }
-    fn finish(&mut self, i: usize) -> Result<(), String> {
-        self.active = Some(i);
-        if i == 0 {
-            self.session.restore()
-        }
-        let out = match i {
-            0 => fs::read_to_string(file("audio")).ok(),
-            1 => audio::find("DP-HS-1015").ok(),
-            _ => audio::find("TV-Station").ok(),
-        };
-        // HDMI endpoints can appear after Windows finishes switching displays.
-        self.hdmi_attempts = if i == 2 && out.is_none() { 40 } else { 0 };
-        let ok = match out {
-            Some(id) => match audio::select(&id) {
-                Ok(()) => {
-                    log("INFO audio selected");
-                    true
+        if let Some(res) = self.checks.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.checks = None;
+            match res {
+                Ok(r) => {
+                    self.releases = r;
+                    let msg = self
+                        .releases
+                        .iter()
+                        .find(|v| v.available(self.cfg.dev))
+                        .map(|v| format!("Доступна версия {}", v.tag_name))
+                        .unwrap_or("Установлена актуальная версия".into());
+                    self.say(msg, false);
+                    log("INFO releases checked")
                 }
                 Err(e) => {
-                    log(&format!("ERROR audio HRESULT={:?}", e.code()));
-                    false
-                }
-            },
-            None => {
-                log("WARN audio endpoint unavailable");
-                false
-            }
-        };
-        if i != 0 {
-            unsafe {
-                use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOW};
-                let uri: Vec<u16> = "steam://open/bigpicture\0".encode_utf16().collect();
-                if ShellExecuteW(
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    uri.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    SW_SHOW,
-                ) as usize
-                    <= 32
-                {
-                    log("ERROR Steam launch");
-                    return Err("Не удалось открыть Steam".into());
+                    log("WARN update check failed");
+                    self.say(e, true)
                 }
             }
         }
-        if i != 0 {
-            log("INFO Steam URI dispatched")
+        if let Some(res) = self.install.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.install = None;
+            match res {
+                Ok(()) => self.exit = true,
+                Err(e) => {
+                    log("WARN install failed");
+                    self.say(e, true)
+                }
+            }
         }
-        self.status = if !ok && i != 0 {
-            "Экран включён, проверьте устройство вывода звука".into()
-        } else if !ok {
-            "ПК • звук оставлен на выборе Windows".into()
-        } else {
-            format!("Активный режим   /   {}", MODES[i])
-        };
-        Ok(())
-    }
-    fn mode(&mut self, i: usize) {
-        if let Err(e) = self.start(i) {
-            log(&format!("ERROR {e}"));
-            self.status = e
+        if !self.hidden || self.menu.is_some() {
+            if self.last_scan.elapsed() > Duration::from_secs(3) {
+                self.scan()
+            }
+            if self.last_levels.elapsed()
+                > Duration::from_millis(if self.menu.is_some() { 95 } else { 600 })
+            {
+                self.levels = [audio::read(false), audio::read(true)];
+                if self.menu.is_some() {
+                    self.peak = audio::peak()
+                }
+                self.last_levels = Instant::now()
+            }
         }
     }
 }
-fn show(c: &Context) {
-    c.send_viewport_cmd(V::Visible(true));
-    c.send_viewport_cmd(V::Minimized(false));
-    c.send_viewport_cmd(V::Focus)
-}
-fn btn(u: &mut Ui, label: &str, w: f32, h: f32, on: bool) -> bool {
-    let text = RichText::new(label).size(15.).color(if on {
-        Color32::from_rgb(32, 27, 48)
-    } else {
-        Color32::WHITE
-    });
-    u.add_sized(
-        [w, h],
-        Button::new(text)
-            .corner_radius(15)
-            .stroke(Stroke::new(1f32, Color32::from_white_alpha(34)))
-            .fill(if on {
-                ACC
-            } else {
-                Color32::from_white_alpha(17)
-            }),
-    )
-    .clicked()
-}
+
 impl eframe::App for App {
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
         [0.; 4]
     }
     fn update(&mut self, c: &Context, _: &mut eframe::Frame) {
-        if let Some(i) = self.initial.take() {
-            self.mode(i)
-        }
-        c.request_repaint_after(Duration::from_millis(120));
-        while let Ok(open) = self.rx.try_recv() {
-            if open {
-                log("INFO window restored");
-                show(c)
+        let old = self.cfg.clone();
+        self.poll(c);
+        if c.input(|i| i.viewport().close_requested()) && !self.exit {
+            c.send_viewport_cmd(V::CancelClose);
+            if self.menu.is_some() {
+                self.close_menu(c)
             } else {
-                self.exit = true
+                self.hide(c)
             }
         }
         if self.exit {
-            log("INFO exit");
-            shell::close(self.h);
+            self.persist();
             c.send_viewport_cmd(V::Close);
             return;
         }
-        if c.input(|i| i.viewport().close_requested()) && self.h != 0 {
-            c.send_viewport_cmd(V::CancelClose);
-            log("INFO hide to tray");
-            c.send_viewport_cmd(V::Visible(false))
+        if self.menu.is_some() {
+            self.menu_ui(c)
+        } else if !self.hidden {
+            self.main_ui(c)
         }
-        match shell::RESCUE.swap(0, std::sync::atomic::Ordering::AcqRel) {
-            1 => {
-                self.record = None;
-                self.hdmi_attempts = 0;
-                if let Err(e) = self.finish(0) {
-                    log(&e)
-                }
-                self.status = "Аварийный возврат на мониторы".into()
-            }
-            2 => self.status = "Ошибка возврата на мониторы. См. логи".into(),
-            _ => {}
+        self.sync(&old, c);
+        if self
+            .dirty
+            .is_some_and(|t| t.elapsed() > Duration::from_millis(450))
+        {
+            self.persist()
         }
-        if self.hdmi_attempts > 0 && self.active == Some(2) {
-            self.hdmi_attempts -= 1;
-            if let Ok(id) = audio::find("TV-Station") {
-                if audio::select(&id).is_ok() {
-                    self.hdmi_attempts = 0;
-                    log("INFO HDMI audio ready");
-                    self.status = "Звук переключён на ТВ".into()
-                }
-            }
-        }
-        while let Ok(key) = self.pad.try_recv() {
-            if let Some(i) = self.record.take() {
-                for k in &mut self.hot {
-                    if *k == key {
-                        k.clear()
-                    }
-                }
-                log(&format!("INFO hotkey assigned profile={i}"));
-                self.hot[i] = key;
-                self.status = "Сочетание сохранено".into();
-                self.save()
-            } else if let Some(i) = self.hot.iter().position(|k| *k == key) {
-                log("INFO hotkey activated");
-                self.mode(i)
-            }
-        }
-        CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(23, 23, 34, 244))
-                    .corner_radius(24)
-                    .inner_margin(24)
-                    .stroke(Stroke::new(1f32, Color32::from_white_alpha(50))),
-            )
-            .show(c, |u| {
-                u.spacing_mut().item_spacing = vec2(8., 10.);
-                u.horizontal(|u| {
-                    u.image((self.icon.id(), vec2(44., 44.)));
-                    let title = u.add_sized(
-                        [290., 44.],
-                        Label::new(
-                            RichText::new(format!("NexPad    /    {}", env!("CARGO_PKG_VERSION")))
-                                .size(21.)
-                                .strong(),
-                        )
-                        .sense(Sense::drag()),
-                    );
-                    if title.drag_started() {
-                        c.send_viewport_cmd(V::StartDrag)
-                    }
-                    if btn(u, "—", 46., 36., false) {
-                        c.send_viewport_cmd(V::Minimized(true))
-                    }
-                    if btn(u, "×", 46., 36., false) {
-                        if self.h != 0 {
-                            log("INFO hide to tray");
-                            c.send_viewport_cmd(V::Visible(false))
-                        } else {
-                            self.exit = true
-                        }
-                    }
-                });
-                u.add_space(6.);
-                u.label(
-                    RichText::new("ЭКРАН И ЗВУК                                      ГЕЙМПАД")
-                        .color(ACC)
-                        .size(12.)
-                        .strong(),
-                );
-                for (i, m) in MODES.iter().enumerate() {
-                    u.horizontal(|u| {
-                        if btn(u, m, 244., 54., self.active == Some(i)) {
-                            self.record = None;
-                            self.mode(i)
-                        }
-                        let rec = self.record == Some(i);
-                        let label = if rec {
-                            "Жду кнопки…"
-                        } else if self.hot[i].is_empty() {
-                            "+ Назначить"
-                        } else {
-                            &self.hot[i]
-                        };
-                        if btn(u, label, 194., 54., rec) {
-                            self.record = if rec { None } else { Some(i) }
-                        }
-                    });
-                }
-                u.colored_label(
-                    SOFT,
-                    "Удерживайте две кнопки 0,5 с. Повторный клик отменяет запись.",
-                );
-                if shell::READY.load(std::sync::atomic::Ordering::Acquire) {
-                    u.colored_label(ACC, "Ctrl + Alt + F8   /   вернуть изображение на мониторы");
-                } else {
-                    u.colored_label(
-                        Color32::LIGHT_RED,
-                        "Ctrl + Alt + F8 недоступно. Проверьте конфликт клавиш.",
-                    );
-                }
-                u.horizontal(|u| {
-                    if btn(
-                        u,
-                        if self.startup {
-                            "Автозапуск   •   вкл"
-                        } else {
-                            "Автозапуск   •   выкл"
-                        },
-                        218.,
-                        44.,
-                        self.startup,
-                    ) {
-                        match shell::startup(!self.startup) {
-                            Ok(()) => {
-                                self.startup = !self.startup;
-                                log(&format!("INFO startup setting={}", self.startup));
-                                self.save()
-                            }
-                            Err(e) => {
-                                log("ERROR startup setting");
-                                self.status = e
-                            }
-                        }
-                    }
-                    if btn(u, "Создать ярлык", 220., 44., false) {
-                        log("INFO shortcut requested");
-                        self.status = shell::shortcut()
-                            .map(|_| "Ярлык создан на рабочем столе".into())
-                            .unwrap_or_else(|e| {
-                                log(&format!("ERROR {e}"));
-                                e
-                            })
-                    }
-                });
-                u.horizontal(|u| {
-                    if btn(u, "Обновить", 112., 40., false) {
-                        if self.h != 0 {
-                            log("INFO update requested");
-                            self.status = shell::ps(include_str!("update.ps1"), self.h)
-                                .map(|_| "Проверка GitHub Releases…".into())
-                                .unwrap_or_else(|e| {
-                                    log(&format!("ERROR {e}"));
-                                    e
-                                })
-                        }
-                    }
-                    if btn(u, "Сброс кнопок", 132., 40., false) {
-                        log("INFO hotkeys reset");
-                        self.hot = Default::default();
-                        self.record = None;
-                        self.save()
-                    }
-                    if btn(u, "Логи", 80., 40., false) {
-                        if std::process::Command::new("explorer.exe")
-                            .arg(file("logs"))
-                            .spawn()
-                            .is_err()
-                        {
-                            self.status = "Не удалось открыть журнал".into()
-                        }
-                    }
-                    if btn(u, "Выход", 96., 40., false) {
-                        self.exit = true
-                    }
-                });
-                u.colored_label(ACC, &self.status);
-            });
+        c.request_repaint_after(Duration::from_millis(if self.menu.is_some() {
+            48
+        } else {
+            160
+        }));
+    }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.persist();
+        log("INFO exit")
     }
 }
-fn main() -> eframe::Result {
+fn main() -> eframe::Result<()> {
+    let updated = std::env::args_os().any(|a| a == "--updated");
+    if updated {
+        for _ in 0..120 {
+            if !shell::present() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100))
+        }
+    }
+    if shell::existing() {
+        return Ok(());
+    }
     journal::init();
     unsafe {
         windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 2);
     }
-    if shell::existing() {
-        log("INFO reopen existing instance");
-        return Ok(());
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (devices, endpoints, live) = inventory_now();
+    let store = file("profiles.json");
+    let mut cfg = Config::read(&store).unwrap_or_else(|_| {
+        if store.exists() {
+            let _ = fs::copy(&store, file("profiles-invalid.json"));
+            log("WARN invalid preferences preserved")
+        }
+        let mut x = Config::detect(&devices, &endpoints);
+        x.ready = file("settings").exists()
+            && x.profiles
+                .iter()
+                .all(|p| display::validate(&p.screens).is_ok());
+        x
+    });
+    let setup = !cfg.ready;
+    let history = updated || (!cfg.last_version.is_empty() && cfg.last_version != VERSION);
+    let saved = cfg.clone();
+    cfg.last_version = VERSION.into();
+    display::set_home(&cfg.profiles[0].screens);
+    let (tx, rx) = channel();
     let h = shell::tray(tx);
-    let hidden = shell::READY.load(std::sync::atomic::Ordering::Acquire)
-        && std::env::args().any(|a| a == "--tray");
-    fs::create_dir_all(file("")).ok();
-    log(&format!("INFO tray={} hidden={hidden}", h != 0));
-    let conf = fs::read_to_string(file("settings")).unwrap_or_default();
-    let mut lines = conf.split('\n');
-    let startup = lines.next() == Some("true");
-    let hot: [String; 3] = std::array::from_fn(|_| lines.next().unwrap_or("").into());
-    let pad = pad::listen();
-    let mut initial = None;
-    if hidden {
+    let pad = pad::listen(cfg.chord, cfg.hold);
+    let mut opening = false;
+    let mut pad_name = String::new();
+    let mut ps = false;
+    let mut battery = None;
+    if h != 0 && std::env::args_os().any(|s| s == "--tray") && !updated {
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            match rx.recv_timeout(Duration::from_millis(80)) {
                 Ok(true) => break,
-                Ok(false) => return Ok(()),
+                Ok(false) => {
+                    shell::close(h);
+                    return Ok(());
+                }
                 Err(_) => {}
             }
-            if let Ok(key) = pad.try_recv() {
-                initial = hot.iter().position(|k| *k == key);
-                if initial.is_some() {
-                    break;
+            while let Ok(m) = pad.rx.try_recv() {
+                match m {
+                    pad::Msg::Open => opening = true,
+                    pad::Msg::Info(n, p, b) => {
+                        pad_name = n;
+                        ps = p;
+                        battery = b
+                    }
+                    pad::Msg::Disconnected => pad_name.clear(),
+                    _ => {}
                 }
+            }
+            if opening {
+                break;
             }
         }
     }
     let rgba = include_bytes!(concat!(env!("OUT_DIR"), "/icon.bin")).to_vec();
-    let viewport = ViewportBuilder::default()
+    let (sw, sh) = shell::size();
+    let mut viewport = ViewportBuilder::default()
         .with_title("NexPad")
         .with_icon(IconData {
             rgba: rgba.clone(),
             width: 64,
             height: 64,
         })
-        .with_inner_size([500., 565.])
+        .with_inner_size([938f32.min(sw * 0.88), 760f32.min(sh * 0.86)])
+        .with_min_inner_size([490., 420.])
         .with_decorations(false)
         .with_transparent(true)
-        .with_resizable(false)
-        .with_visible(true);
-    let result = eframe::run_native(
+        .with_resizable(true);
+    if let Some([x, y, w, h]) = cfg
+        .geometry
+        .filter(|g| shell::available_window(g[0] + 40., g[1] + 24.))
+    {
+        viewport = viewport.with_inner_size([w, h]).with_position([x, y]);
+    }
+    let r = eframe::run_native(
         "NexPad",
         eframe::NativeOptions {
             viewport,
@@ -435,73 +585,81 @@ fn main() -> eframe::Result {
             ..Default::default()
         },
         Box::new(move |cc| {
-            let icon = cc.egui_ctx.load_texture(
+            let c = cc.egui_ctx.clone();
+            ui::style(&c);
+            c.set_zoom_factor(cfg.scale as f32 / 100.);
+            let icon = c.load_texture(
                 "NexPad",
                 ColorImage::from_rgba_unmultiplied([64, 64], &rgba),
                 Default::default(),
             );
-            let ctx = cc.egui_ctx.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(200));
-                ctx.request_repaint()
-            });
-            Ok(Box::new(App {
-                h,
-                rx,
-                pad,
-                initial,
-                hdmi_attempts: 0,
-                hot,
-                record: None,
-                startup,
-                active: None,
-                status: "ТВ   /   4K • 120 Гц   /   Steam Big Picture".into(),
+            let wizard = editor::Wizard::new(&cfg);
+            let mut app = App {
+                cfg,
+                saved,
+                store,
+                dirty: Some(Instant::now()),
+                save_error: false,
+                devices,
+                endpoints,
+                live,
+                current: [audio::current(false), audio::current(true)],
+                levels: [audio::read(false), audio::read(true)],
+                peak: 0.,
                 session: session::Worker::new(),
+                router: audio::router(),
+                route: Default::default(),
+                original: None,
+                active: None,
+                steam_changed: false,
+                pad,
+                pad_name,
+                ps,
+                battery,
+                record: None,
+                progress: 0.,
+                tray: rx,
                 exit: false,
+                hidden: opening,
+                opening,
+                init: false,
                 icon,
-            }))
+                tab: if history { 3 } else { 0 },
+                edit: 0,
+                setup,
+                wizard,
+                menu: None,
+                resume_after: None,
+                notice: None,
+                last_scan: Instant::now(),
+                last_levels: Instant::now(),
+                startup: shell::registered(),
+                checks: None,
+                install: None,
+                download: Default::default(),
+                releases: vec![],
+                history,
+            };
+            if h == 0 {
+                app.say("Системный трей недоступен", true)
+            }
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(115));
+                c.request_repaint()
+            });
+            Ok(Box::new(app))
         }),
     );
-    if result.is_err() {
-        log("ERROR UI failed")
+    shell::close(h);
+    if r.is_err() {
+        log("ERROR renderer failed")
     }
-    result
+    r
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn artwork_size() {
-        assert_eq!(
-            include_bytes!(concat!(env!("OUT_DIR"), "/icon.bin")).len(),
-            64 * 64 * 4
-        );
-    }
-    #[test]
-    fn profiles() {
-        assert_eq!(MODES.len(), 3);
-        assert!(MODES[1..].iter().all(|m| m.starts_with("ТВ")));
-    }
-    #[test]
-    #[ignore = "requires local screens and audio devices"]
-    fn validate_hardware() {
-        unsafe {
-            windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 2);
-        }
-        let layout = display::active().unwrap();
-        layout.set(false).unwrap();
-        assert!(layout.monitors().is_some());
-        assert_eq!(display::plan(true).unwrap().names(), ["TV-Station"]);
-        assert_eq!(
-            display::plan(false).unwrap().names(),
-            ["LG ULTRAGEAR", "LG ULTRAGEAR"]
-        );
-        assert!(audio::find("DP-HS-1015").is_ok());
-        if layout.names().iter().any(|n| n == "TV-Station") {
-            assert!(audio::find("TV-Station").is_ok());
-        }
-    }
+#[test]
+fn artwork_size() {
+    assert_eq!(
+        include_bytes!(concat!(env!("OUT_DIR"), "/icon.bin")).len(),
+        64 * 64 * 4
+    )
 }
-mod desktop;
-mod session;

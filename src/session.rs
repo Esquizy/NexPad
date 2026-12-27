@@ -106,7 +106,20 @@ fn placement(h: HWND) -> Option<WINDOWPLACEMENT> {
 }
 // Keep Explorer COM objects on one apartment. Continue monitoring while the UI is hidden.
 pub struct Worker(std::sync::mpsc::Sender<Action>);
+#[derive(Clone, Default)]
+pub struct Rules {
+    pub windows: bool,
+    pub icons: bool,
+    pub steam: bool,
+    pub focus: bool,
+    pub protect: bool,
+    pub recover: bool,
+    pub screens: Vec<crate::display::Screen>,
+    pub backup: u32,
+    pub borderless: bool,
+}
 enum Action {
+    Watch(Rules),
     Capture(std::sync::mpsc::Sender<()>),
     Restore,
     Cancel,
@@ -128,6 +141,13 @@ impl Worker {
                         }
                         if done.send(()).is_err() {
                             current = None
+                        }
+                    }
+                    Ok(Action::Watch(r)) => {
+                        if let Some(s) = current.as_mut() {
+                            s.rules = r;
+                            s.corrected = false;
+                            s.missing = 0;
                         }
                     }
                     Ok(Action::Restore) => {
@@ -152,6 +172,9 @@ impl Worker {
         rx.recv_timeout(Duration::from_secs(4))
             .map_err(|_| "Не удалось сохранить рабочий стол. Повторите переключение.".to_string())
     }
+    pub fn watch(&self, r: Rules) {
+        let _ = self.0.send(Action::Watch(r));
+    }
     pub fn restore(&self) {
         let _ = self.0.send(Action::Restore);
     }
@@ -165,7 +188,10 @@ struct Session {
     was_big: bool,
     known: HashSet<usize>,
     attempts: std::collections::HashMap<usize, crate::focus::Attempt>,
-    signal: Option<crate::display::Signal>,
+    signal: Vec<(u32, u32, u32)>,
+    rules: Rules,
+    positions: Vec<(usize, u32, WINDOWPLACEMENT)>,
+    missing: u8,
     corrected: bool,
     next: Instant,
     returning: Option<Instant>,
@@ -194,7 +220,10 @@ impl Session {
                 .map(|w| w.h as usize)
                 .collect(),
             attempts: Default::default(),
-            signal: None,
+            signal: vec![],
+            rules: Default::default(),
+            positions: capture_positions(),
+            missing: 0,
             corrected: false,
             next: Instant::now(),
             returning: None,
@@ -208,7 +237,7 @@ impl Session {
         if self.returning() {
             return;
         }
-        if !self.was_big {
+        if self.rules.steam && !self.was_big {
             steam_uri("steam://close/bigpicture")
         }
         self.returning = Some(Instant::now());
@@ -221,13 +250,16 @@ impl Session {
                 return false;
             }
             self.pass += 1;
-            if let Some(icons) = &self.icons {
+            if self.rules.windows && self.pass == 2 {
+                restore_positions(&self.positions)
+            }
+            if let Some(icons) = self.icons.as_ref().filter(|_| self.rules.icons) {
                 match icons.restore() {
                     Ok(n) => log(&format!("INFO desktop icons repositioned={n}")),
                     Err(_) => log("WARN desktop restore failed"),
                 }
             }
-            if !self.was_big {
+            if self.rules.steam && !self.was_big {
                 let list = windows();
                 if let Some(h) = main_window(&list) {
                     if let Some(saved) = self.steam {
@@ -260,17 +292,50 @@ impl Session {
             return false;
         }
         self.next = now + Duration::from_millis(450);
+        if self.rules.screens.is_empty()
+            || crate::shell::RESCUE.load(std::sync::atomic::Ordering::Acquire) != 0
+        {
+            return false;
+        }
         if let Ok(layout) = crate::display::active() {
-            let signal = layout.signal();
-            if signal != self.signal {
-                log(&format!("INFO TV mode changed: {signal:?}"));
-                self.signal = signal;
-            } else if !self.corrected && signal.is_some_and(crate::display::Signal::too_fast) {
-                self.corrected = true;
-                if let Err(e) = crate::display::correct_high_rate() {
-                    log(&format!("WARN 120 Hz retry failed: {e}"))
+            let live = layout.screens();
+            let signal = live.iter().map(|s| (s.w, s.h, s.hz)).collect::<Vec<_>>();
+            let target = &self.rules.screens[0];
+            if !live.iter().any(|a| a.id == target.id) {
+                if self.rules.recover && self.missing < 8 {
+                    self.missing += 1;
+                    if self.missing == 3 || self.missing == 5 {
+                        let mut retry = self.rules.screens.clone();
+                        if self.missing == 5 {
+                            retry[0].hz = self.rules.backup
+                        }
+                        let _ = crate::display::recover(&retry);
+                    } else if self.missing == 8 {
+                        let ok = crate::display::restore_pc().is_ok();
+                        crate::shell::RESCUE
+                            .store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
+                        crate::shell::wake();
+                    }
                 }
+                return false;
             }
+            self.missing = 0;
+            if signal != self.signal {
+                log(&format!("INFO display sizes and mHz {signal:?}"));
+                self.signal = signal
+            } else if self.rules.protect
+                && !self.corrected
+                && target.hz > 0
+                && live
+                    .iter()
+                    .any(|s| s.id == target.id && s.hz > target.hz + 1000)
+            {
+                self.corrected = true;
+                let _ = crate::display::correct(&self.rules.screens);
+            }
+        }
+        if !self.rules.focus && !self.rules.borderless {
+            return false;
         }
         let list = windows();
         self.known
@@ -310,12 +375,22 @@ impl Session {
                     });
                 }
                 let fg = GetForegroundWindow();
+                if self.rules.borderless && !self.attempts.contains_key(&id) {
+                    fit_window(w.h, width, height);
+                }
+                if !self.rules.focus {
+                    self.known.insert(id);
+                    continue;
+                }
                 if fg == w.h {
                     log("INFO game already foreground");
                     self.known.insert(id);
                     continue;
                 }
                 let foreground = path(fg);
+                if crate::OVERLAY.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
                 if !(fg.is_null()
                     || steam(&foreground)
                     || foreground.ends_with(r"\explorer.exe")
@@ -340,9 +415,7 @@ impl Session {
 }
 #[test]
 fn game_paths() {
-    assert!(game(
-        r"d:\games\steamapps\common\tekken 7\tekkengame\binaries\win64\tekkengame-win64-shipping.exe"
-    ));
+    assert!(game(r"d:\games\steamapps\common\sample\bin\game.exe"));
     assert!(!game(r"c:\steam\steamwebhelper.exe"));
     assert!(!game(r"d:\steamapps\common\game\launcher.exe"));
 }
@@ -386,4 +459,73 @@ fn capture_with_blocked_window_owner() {
         result.unwrap();
         w.cancel();
     }
+}
+
+type Position = (usize, u32, WINDOWPLACEMENT);
+unsafe extern "system" fn position(h: HWND, l: LPARAM) -> i32 {
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, &mut pid);
+    if pid == std::process::id()
+        || IsWindowVisible(h) == 0
+        || GetWindow(h, GW_OWNER) != null_mut()
+        || GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION != WS_CAPTION
+        || GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
+    {
+        return 1;
+    }
+    let exe = path(h);
+    if !exe.is_empty() && !steam(&exe) && !game(&exe) {
+        if let Some(p) = placement(h) {
+            (*(l as *mut Vec<Position>)).push((h as usize, pid, p))
+        }
+    }
+    1
+}
+fn capture_positions() -> Vec<Position> {
+    let mut out = vec![];
+    unsafe {
+        EnumWindows(Some(position), &mut out as *mut _ as isize);
+    }
+    out
+}
+fn restore_positions(list: &[Position]) {
+    unsafe {
+        for &(h, owner, mut p) in list {
+            let h = h as HWND;
+            let mut pid = 0;
+            if GetWindowThreadProcessId(h, &mut pid) == 0 || pid != owner || IsWindowVisible(h) == 0
+            {
+                continue;
+            }
+            p.flags |= WPF_ASYNCWINDOWPLACEMENT;
+            if p.showCmd == SW_SHOWNORMAL as u32 {
+                p.showCmd = SW_SHOWNOACTIVATE as u32
+            }
+            if p.showCmd == SW_SHOWMINIMIZED as u32 {
+                p.showCmd = SW_SHOWMINNOACTIVE as u32
+            }
+            SetWindowPlacement(h, &p);
+        }
+    }
+}
+unsafe fn fit_window(h: HWND, w: i32, height: i32) {
+    let style = GetWindowLongW(h, GWL_STYLE) as u32;
+    if style & WS_CAPTION != WS_CAPTION {
+        return;
+    }
+    SetWindowLongW(
+        h,
+        GWL_STYLE,
+        ((style & !WS_OVERLAPPEDWINDOW) | WS_POPUP) as i32,
+    );
+    SetWindowPos(
+        h,
+        null_mut(),
+        0,
+        0,
+        w,
+        height,
+        SWP_ASYNCWINDOWPOS | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
+    );
+    log("INFO borderless window requested")
 }
