@@ -1,14 +1,32 @@
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::{
     os::windows::process::CommandExt,
     process::Command,
     ptr::*,
     sync::{mpsc::Sender, OnceLock},
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_F8,
+};
 use windows_sys::Win32::{
     Foundation::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
+pub static READY: AtomicBool = AtomicBool::new(false);
+pub static RESCUE: AtomicU8 = AtomicU8::new(0);
+const BACK: i32 = 88;
+unsafe fn register(h: HWND) -> bool {
+    RegisterHotKey(h, BACK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F8 as u32) != 0
+}
+#[test]
+#[ignore = "checks shortcut availability on this machine"]
+fn hotkey_available() {
+    unsafe {
+        assert!(register(null_mut()));
+        assert_ne!(UnregisterHotKey(null_mut(), BACK), 0)
+    }
+}
 static TX: OnceLock<Sender<bool>> = OnceLock::new();
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -48,7 +66,31 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         let _ = TX.get().unwrap().send(false);
         return 0;
     }
+    // Run independently of the rendering loop, including before the first window opens.
+    if m == WM_HOTKEY && w == BACK as usize {
+        crate::log("INFO emergency monitors requested");
+        let mut result = Err(String::new());
+        for _ in 0..3 {
+            result = crate::display::plan(false).and_then(|l| l.set(true));
+            if result.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        match result {
+            Ok(()) => {
+                crate::log("INFO emergency monitors applied");
+                RESCUE.store(1, Ordering::Release)
+            }
+            Err(e) => {
+                crate::log(&format!("ERROR emergency {e}"));
+                RESCUE.store(2, Ordering::Release)
+            }
+        }
+        return 0;
+    }
     if m == WM_CLOSE {
+        UnregisterHotKey(h, BACK);
         icon(h, NIM_DELETE);
         DestroyWindow(h);
         PostQuitMessage(0);
@@ -88,6 +130,13 @@ pub fn tray(tx: Sender<bool>) -> usize {
             send.send(0).ok();
             return;
         }
+        let ok = register(h);
+        READY.store(ok, Ordering::Release);
+        crate::log(if ok {
+            "INFO rescue shortcut registered"
+        } else {
+            "ERROR rescue shortcut unavailable"
+        });
         send.send(h as usize).ok();
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

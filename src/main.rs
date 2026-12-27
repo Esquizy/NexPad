@@ -6,12 +6,7 @@ mod display;
 mod pad;
 mod shell;
 use eframe::egui::{ViewportCommand as V, *};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::mpsc::Receiver,
-    time::{Duration, Instant},
-};
+use std::{fs, path::PathBuf, sync::mpsc::Receiver, time::Duration};
 const MODES: [&str; 3] = ["ПК", "ТВ + наушники", "ТВ + динамики"];
 const ACC: Color32 = Color32::from_rgb(192, 174, 255);
 const SOFT: Color32 = Color32::from_rgb(175, 177, 200);
@@ -19,11 +14,6 @@ fn file(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
         .join("NexPad")
         .join(name)
-}
-struct Pending {
-    old: display::Layout,
-    mode: usize,
-    until: Instant,
 }
 struct App {
     h: usize,
@@ -35,9 +25,9 @@ struct App {
     active: Option<usize>,
     status: String,
     pc: Option<display::Layout>,
-    pending: Option<Pending>,
     exit: bool,
     initial: Option<usize>,
+    hdmi_attempts: u8,
     icon: TextureHandle,
 }
 impl App {
@@ -77,14 +67,8 @@ impl App {
         if i != 0 || !self.pc.as_ref().is_some_and(|l| l.set(true).is_ok()) {
             target.set(true)?
         }
-        log("INFO display applied; pending confirmation");
-        self.pending = Some(Pending {
-            old,
-            mode: i,
-            until: Instant::now() + Duration::from_secs(20),
-        });
-        self.status = "Видно изображение? Сохраните режим или повторите сочетание.".into();
-        Ok(())
+        log("INFO display applied");
+        self.finish(i)
     }
     fn finish(&mut self, i: usize) -> Result<(), String> {
         self.active = Some(i);
@@ -93,6 +77,8 @@ impl App {
             1 => audio::find("DP-HS-1015").ok(),
             _ => audio::find("TV-Station").ok(),
         };
+        // HDMI endpoints can appear after Windows finishes switching displays.
+        self.hdmi_attempts = if i == 2 && out.is_none() { 40 } else { 0 };
         let ok = match out {
             Some(id) => match audio::select(&id) {
                 Ok(()) => {
@@ -140,41 +126,10 @@ impl App {
         };
         Ok(())
     }
-    fn confirm(&mut self, yes: bool) {
-        if let Some(p) = self.pending.take() {
-            log(&format!("INFO confirmation={yes}"));
-            if yes {
-                if let Err(e) = self.finish(p.mode) {
-                    log(&format!("ERROR {e}"));
-                    self.status = e
-                }
-            } else {
-                self.status = p
-                    .old
-                    .set(true)
-                    .map(|_| {
-                        log("INFO rollback succeeded");
-                        "Восстановлены предыдущие экраны".into()
-                    })
-                    .unwrap_or_else(|e| {
-                        log(&format!("ERROR {e}"));
-                        e
-                    })
-            }
-        }
-    }
-    fn mode(&mut self, i: usize, c: &Context) {
-        if let Some(p) = &self.pending {
-            self.confirm(i == p.mode);
-            return;
-        }
+    fn mode(&mut self, i: usize) {
         if let Err(e) = self.start(i) {
             log(&format!("ERROR {e}"));
             self.status = e
-        }
-        if self.pending.is_some() {
-            show(c);
-            c.send_viewport_cmd(V::OuterPosition(pos2(80., 80.)))
         }
     }
 }
@@ -208,14 +163,14 @@ impl eframe::App for App {
     }
     fn update(&mut self, c: &Context, _: &mut eframe::Frame) {
         if let Some(i) = self.initial.take() {
-            self.mode(i, c)
+            self.mode(i)
         }
         c.request_repaint_after(Duration::from_millis(120));
         while let Ok(open) = self.rx.try_recv() {
             if open {
                 log("INFO window restored");
                 show(c)
-            } else if self.pending.is_none() {
+            } else {
                 self.exit = true
             }
         }
@@ -230,13 +185,25 @@ impl eframe::App for App {
             log("INFO hide to tray");
             c.send_viewport_cmd(V::Visible(false))
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| Instant::now() >= p.until)
-        {
-            log("WARN display timeout");
-            self.confirm(false)
+        match shell::RESCUE.swap(0, std::sync::atomic::Ordering::AcqRel) {
+            1 => {
+                self.record = None;
+                self.hdmi_attempts = 0;
+                self.active = Some(0);
+                self.status = "Аварийный возврат на мониторы".into()
+            }
+            2 => self.status = "Ошибка возврата на мониторы. См. логи".into(),
+            _ => {}
+        }
+        if self.hdmi_attempts > 0 && self.active == Some(2) {
+            self.hdmi_attempts -= 1;
+            if let Ok(id) = audio::find("TV-Station") {
+                if audio::select(&id).is_ok() {
+                    self.hdmi_attempts = 0;
+                    log("INFO HDMI audio ready");
+                    self.status = "Звук переключён на ТВ".into()
+                }
+            }
         }
         while let Ok(key) = self.pad.try_recv() {
             if let Some(i) = self.record.take() {
@@ -251,7 +218,7 @@ impl eframe::App for App {
                 self.save()
             } else if let Some(i) = self.hot.iter().position(|k| *k == key) {
                 log("INFO hotkey activated");
-                self.mode(i, c)
+                self.mode(i)
             }
         }
         CentralPanel::default()
@@ -301,7 +268,7 @@ impl eframe::App for App {
                     u.horizontal(|u| {
                         if btn(u, m, 244., 54., self.active == Some(i)) {
                             self.record = None;
-                            self.mode(i, c)
+                            self.mode(i)
                         }
                         let rec = self.record == Some(i);
                         let label = if rec {
@@ -320,52 +287,48 @@ impl eframe::App for App {
                     SOFT,
                     "Удерживайте две кнопки 0,5 с. Повторный клик отменяет запись.",
                 );
-                if let Some(p) = &self.pending {
-                    let left = p.until.saturating_duration_since(Instant::now()).as_secs() + 1;
-                    u.horizontal(|u| {
-                        if btn(u, "Сохранить режим", 218., 44., true) {
-                            self.confirm(true)
-                        }
-                        if btn(u, &format!("Вернуть • {left} с"), 220., 44., false) {
-                            self.confirm(false)
-                        }
-                    });
+                if shell::READY.load(std::sync::atomic::Ordering::Acquire) {
+                    u.colored_label(ACC, "Ctrl + Alt + F8   /   вернуть изображение на мониторы");
                 } else {
-                    u.horizontal(|u| {
-                        if btn(
-                            u,
-                            if self.startup {
-                                "Автозапуск   •   вкл"
-                            } else {
-                                "Автозапуск   •   выкл"
-                            },
-                            218.,
-                            44.,
-                            self.startup,
-                        ) {
-                            match shell::startup(!self.startup) {
-                                Ok(()) => {
-                                    self.startup = !self.startup;
-                                    log(&format!("INFO startup setting={}", self.startup));
-                                    self.save()
-                                }
-                                Err(e) => {
-                                    log("ERROR startup setting");
-                                    self.status = e
-                                }
+                    u.colored_label(
+                        Color32::LIGHT_RED,
+                        "Ctrl + Alt + F8 недоступно. Проверьте конфликт клавиш.",
+                    );
+                }
+                u.horizontal(|u| {
+                    if btn(
+                        u,
+                        if self.startup {
+                            "Автозапуск   •   вкл"
+                        } else {
+                            "Автозапуск   •   выкл"
+                        },
+                        218.,
+                        44.,
+                        self.startup,
+                    ) {
+                        match shell::startup(!self.startup) {
+                            Ok(()) => {
+                                self.startup = !self.startup;
+                                log(&format!("INFO startup setting={}", self.startup));
+                                self.save()
+                            }
+                            Err(e) => {
+                                log("ERROR startup setting");
+                                self.status = e
                             }
                         }
-                        if btn(u, "Создать ярлык", 220., 44., false) {
-                            log("INFO shortcut requested");
-                            self.status = shell::shortcut()
-                                .map(|_| "Ярлык создан на рабочем столе".into())
-                                .unwrap_or_else(|e| {
-                                    log(&format!("ERROR {e}"));
-                                    e
-                                })
-                        }
-                    });
-                }
+                    }
+                    if btn(u, "Создать ярлык", 220., 44., false) {
+                        log("INFO shortcut requested");
+                        self.status = shell::shortcut()
+                            .map(|_| "Ярлык создан на рабочем столе".into())
+                            .unwrap_or_else(|e| {
+                                log(&format!("ERROR {e}"));
+                                e
+                            })
+                    }
+                });
                 u.horizontal(|u| {
                     if btn(u, "Обновить", 112., 40., false) {
                         if self.h != 0 {
@@ -394,7 +357,6 @@ impl eframe::App for App {
                         }
                     }
                     if btn(u, "Выход", 96., 40., false) {
-                        self.confirm(false);
                         self.exit = true
                     }
                 });
@@ -413,7 +375,8 @@ fn main() -> eframe::Result {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let h = shell::tray(tx);
-    let hidden = h != 0 && std::env::args().any(|a| a == "--tray");
+    let hidden = shell::READY.load(std::sync::atomic::Ordering::Acquire)
+        && std::env::args().any(|a| a == "--tray");
     fs::create_dir_all(file("")).ok();
     log(&format!("INFO tray={} hidden={hidden}", h != 0));
     let conf = fs::read_to_string(file("settings")).unwrap_or_default();
@@ -445,7 +408,7 @@ fn main() -> eframe::Result {
             width: 64,
             height: 64,
         })
-        .with_inner_size([500., 530.])
+        .with_inner_size([500., 565.])
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
@@ -473,13 +436,13 @@ fn main() -> eframe::Result {
                 rx,
                 pad,
                 initial,
+                hdmi_attempts: 0,
                 hot,
                 record: None,
                 startup,
                 active: None,
                 status: "ТВ открывает Steam Big Picture   •   × сворачивает в трей".into(),
                 pc: None,
-                pending: None,
                 exit: false,
                 icon,
             }))
@@ -520,8 +483,9 @@ mod tests {
             display::plan(false).unwrap().names(),
             ["LG ULTRAGEAR", "LG ULTRAGEAR"]
         );
-        for part in ["TV-Station", "DP-HS-1015"] {
-            assert!(audio::find(part).is_ok());
+        assert!(audio::find("DP-HS-1015").is_ok());
+        if layout.names().iter().any(|n| n == "TV-Station") {
+            assert!(audio::find("TV-Station").is_ok());
         }
     }
 }
