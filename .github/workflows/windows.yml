@@ -1,7 +1,7 @@
 name: NexPad
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, test]
     tags: ['v*']
   pull_request:
 permissions:
