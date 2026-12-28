@@ -47,12 +47,19 @@ impl Profile {
         }
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DisplayRoles {
+    pub monitors: Vec<String>,
+    pub tv: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub schema: u8,
     pub profiles: Vec<Profile>,
     pub aliases: BTreeMap<String, String>,
+    pub display_roles: Option<DisplayRoles>,
     pub volumes: BTreeMap<String, u8>,
     pub ready: bool,
     pub chord: u32,
@@ -74,6 +81,8 @@ pub struct Config {
     pub recover: bool,
     pub auto_update: bool,
     pub channel: crate::updates::Channel,
+    pub log_policy: crate::journal::Policy,
+    pub advanced_settings: bool,
     pub geometry: Option<[f32; 4]>,
     pub last_version: String,
 }
@@ -83,6 +92,7 @@ impl Default for Config {
             schema: 2,
             profiles: vec![],
             aliases: Default::default(),
+            display_roles: None,
             volumes: Default::default(),
             ready: false,
             chord: 240,
@@ -104,6 +114,8 @@ impl Default for Config {
             recover: false,
             auto_update: false,
             channel: Default::default(),
+            log_policy: Default::default(),
+            advanced_settings: false,
             geometry: None,
             last_version: String::new(),
         }
@@ -207,6 +219,17 @@ impl Config {
         }
         c
     }
+    pub fn tv_id(&self) -> Option<&str> {
+        if let Some(roles) = &self.display_roles {
+            return roles.tv.as_deref();
+        }
+        self.profiles
+            .iter()
+            .find(|p| p.preset == Some(1))
+            .and_then(|p| p.screens.first())
+            .map(|screen| screen.id.as_str())
+    }
+
     pub fn detect(devices: &[Device], audio: &[Endpoint], old: &str) -> Self {
         let mut home = display::active().map(|l| l.screens()).unwrap_or_default();
         let inactive: Vec<_> = devices.iter().filter(|d| d.live.is_none()).collect();
@@ -311,6 +334,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_roles_survive_a_changed_inventory() {
+        let mut cfg = Config::generate(&[], &[], vec![], None, String::new(), String::new());
+        cfg.profiles[1].screens.push(Screen {
+            id: "original-hdmi".into(),
+            hz: 144000,
+            ..Default::default()
+        });
+        assert_eq!(cfg.tv_id(), Some("original-hdmi"));
+        cfg.display_roles = Some(DisplayRoles {
+            monitors: vec!["monitor".into()],
+            tv: Some("new-hdmi".into()),
+        });
+        assert_eq!(cfg.tv_id(), Some("new-hdmi"));
+        cfg.display_roles.as_mut().unwrap().tv = None;
+        assert_eq!(cfg.tv_id(), None);
+    }
+
     #[test]
     fn presets() {
         let c = Config::generate(&[], &[], vec![], None, String::new(), String::new());

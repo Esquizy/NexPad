@@ -12,10 +12,7 @@ impl Wizard {
         let tv = c.profiles.iter().find(|p| p.preset == Some(1));
         Self {
             home: c.profiles[0].screens.clone(),
-            tv: tv
-                .and_then(|t| t.screens.first())
-                .map(|s| s.id.clone())
-                .unwrap_or_default(),
+            tv: c.tv_id().unwrap_or_default().into(),
             phones: tv.map(|t| t.output.clone()).unwrap_or_default(),
             speakers: c
                 .profiles
@@ -354,6 +351,10 @@ impl App {
                             .filter(|p| p.preset.is_none())
                             .cloned(),
                     );
+                    self.cfg.display_roles = Some(config::DisplayRoles {
+                        monitors: w.home.iter().map(|screen| screen.id.clone()).collect(),
+                        tv: (!w.tv.is_empty()).then(|| w.tv.clone()),
+                    });
                     self.cfg.profiles = profiles;
                     self.cfg.ready = true;
                     self.setup = false;

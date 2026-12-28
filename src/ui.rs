@@ -896,6 +896,58 @@ impl App {
                     }
                 });
             }
+            u.separator();
+            let mut notes_channel = self.notes_channel.unwrap_or(self.cfg.channel);
+            u.label("Что нового?");
+            u.horizontal_wrapped(|u| {
+                for channel in Channel::ALL {
+                    if u.selectable_label(notes_channel == channel, channel.label())
+                        .clicked()
+                    {
+                        notes_channel = channel;
+                        self.notes_channel = Some(channel);
+                    }
+                }
+            });
+            if let Some(release) = self
+                .releases
+                .iter()
+                .find(|r| r.channel() == Some(notes_channel))
+            {
+                u.label(format!(
+                    "{} · {}",
+                    release.tag_name,
+                    release
+                        .published_at
+                        .as_ref()
+                        .and_then(|date| date.get(..10))
+                        .unwrap_or("Дата выпуска недоступна")
+                ));
+                muted(u, "Источник · выпуски NexPad на GitHub");
+                if let Some(notes) = release.body.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let description = match notes_channel {
+                        Channel::Main => "Основные изменения",
+                        Channel::Dev => "Изменения и исправления",
+                        Channel::Test => "Изменения, проверка и известные проблемы",
+                    };
+                    u.collapsing(description, |u| {
+                        let summary = notes
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        u.label(summary);
+                        u.collapsing("Полное описание выпуска", |u| {
+                            u.label(notes);
+                        });
+                    });
+                } else {
+                    muted(u, "Описание выпуска недоступно");
+                }
+            } else {
+                muted(u, "Нет описания доступного выпуска");
+            }
             if let Some(target) = self.channel_prompt {
                 let target_release = self.releases.iter().find(|r| r.channel() == Some(target));
                 let target_tag = target_release
@@ -927,6 +979,7 @@ impl App {
                 {
                     Some(true) => {
                         self.cfg.channel = target;
+                        self.notes_channel = None;
                         self.channel_prompt = None;
                         self.downgrade_prompt = None;
                     }
@@ -1021,14 +1074,55 @@ impl App {
     fn settings(&mut self, u: &mut Ui) {
         heading(u, "Настройки");
         self.update_channels(u);
-        u.collapsing("Расположение данных", |u| {
+        box_ui(u, "Папка данных", |u| {
+            let path = storage::data().display().to_string();
+            u.label(&path);
+            u.horizontal_wrapped(|u| {
+                if u.button("Открыть папку").clicked() && !shell::open(&path) {
+                    self.say("Не удалось открыть папку данных", true);
+                }
+                if u.add_enabled(self.original.is_none() && self.install.is_none(), Button::new("Папка данных…")).clicked() {
+                    if let Some(target) = shell::choose_folder("Куда перенести данные NexPad?") {
+                        let description = format!(
+                            "Скопировать данные в папку NexPad внутри {} и перезапустить приложение? Исходные данные сохранятся.",
+                            target.display()
+                        );
+                        if shell::message(&description, true) == 6 {
+                            self.persist();
+                            if !self.save_error {
+                                let result = storage::move_data(&target).and_then(|changed| {
+                                    if changed {
+                                        self.exit = true;
+                                        std::process::Command::new(std::env::current_exe()?).arg("--updated").spawn()?;
+                                    }
+                                    Ok(())
+                                });
+                                if let Err(error) = result {
+                                    self.say(format!("Не удалось завершить перенос. {error}"), true);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        u.checkbox(&mut self.cfg.advanced_settings, "Расширенные настройки");
+        if self.cfg.advanced_settings {
+            u.collapsing("Расположение данных", |u| {
             let data = storage::data();
             u.label(format!("Профили и настройки · {}", data.display()));
-            let app = data.parent().unwrap_or(data);
+            let app = storage::program_root().unwrap_or_else(|_| data.to_path_buf());
             if u.button("Открыть папку NexPad").clicked() && !shell::open(&app.to_string_lossy())
             {
                 self.say("Не удалось открыть папку NexPad", true);
             }
+            let policy = &mut self.cfg.log_policy;
+            u.add(Slider::new(&mut policy.days, 1..=30).text("Срок хранения, дней"))
+                .on_hover_text("Старые закрытые журналы удаляются после этого срока.");
+            u.add(Slider::new(&mut policy.file_mib, 1..=16).text("Размер файла, МБ"))
+                .on_hover_text("При достижении размера NexPad начинает новый журнал. Ротация выполняется также раз в сутки.");
+            u.add(Slider::new(&mut policy.total_mib, (policy.file_mib * 2)..=128).text("Общий лимит, МБ"))
+                .on_hover_text("При достижении лимита сначала удаляются старые закрытые журналы NexPad.");
             let logs = journal::folder();
             u.label(format!("Журналы · {}", logs.display()));
             if !logs.is_dir() {
@@ -1059,6 +1153,7 @@ impl App {
                 }
             });
         });
+        }
         box_ui(u, "Окно и запуск", |u| {
             if toggle(
                 u,
@@ -1333,11 +1428,30 @@ impl App {
             }
         });
         box_ui(u, "Устройства", |u| {
+            if let Some(id) = self.cfg.tv_id() {
+                if !self.devices.iter().any(|d| d.id == id) {
+                    u.colored_label(
+                        Color32::LIGHT_RED,
+                        "Назначенный ТВ недоступен. Назначение сохранено.",
+                    );
+                }
+            }
             for (number, d) in self.devices.iter().enumerate() {
+                let role = if self.cfg.tv_id() == Some(d.id.as_str()) {
+                    "ТВ"
+                } else if self.cfg.display_roles.as_ref().map_or_else(
+                    || self.cfg.profiles[0].screens.iter().any(|s| s.id == d.id),
+                    |roles| roles.monitors.contains(&d.id),
+                ) {
+                    "Монитор ПК"
+                } else {
+                    "Роль не назначена"
+                };
                 u.label(format!(
-                    "{}  ·  {}  ·  {}",
+                    "{}  ·  {}  ·  {}  ·  {}",
                     number + 1,
                     d.label,
+                    role,
                     d.live
                         .as_ref()
                         .map(|s| s.info())

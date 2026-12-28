@@ -85,6 +85,8 @@ struct App {
     active: Option<usize>,
     steam_changed: bool,
     pad: pad::Pad,
+    pad_messages: Vec<pad::Msg>,
+    pad_settings: bool,
     pad_name: String,
     ps: bool,
     battery: Option<u8>,
@@ -115,6 +117,7 @@ struct App {
     channel_prompt: Option<updates::Channel>,
     releases_checked: Option<Instant>,
     releases_error: bool,
+    notes_channel: Option<updates::Channel>,
     downgrade_prompt: Option<Release>,
     feedback_category: usize,
     shared_log: Result<String, String>,
@@ -152,6 +155,9 @@ impl App {
         }
         match self.cfg.save(&self.store) {
             Ok(()) => {
+                if let Err(error) = storage::record(&self.store, "profiles") {
+                    log(&format!("WARN ownership manifest not saved {error}"));
+                }
                 self.saved = self.cfg.clone();
                 self.save_error = false;
                 log("INFO preferences saved");
@@ -166,6 +172,10 @@ impl App {
         }
     }
     fn sync(&mut self, old: &Config, c: &Context) {
+        if old.log_policy != self.cfg.log_policy {
+            self.cfg.log_policy = self.cfg.log_policy.bounded();
+            journal::set_policy(self.cfg.log_policy);
+        }
         if *old == self.cfg {
             return;
         }
@@ -363,7 +373,7 @@ impl App {
             2 => self.say("Не удалось вернуть мониторы", true),
             _ => {}
         }
-        while let Ok(msg) = self.pad.rx.try_recv() {
+        for msg in std::mem::take(&mut self.pad_messages) {
             match msg {
                 pad::Msg::Info(n, ps, b) => {
                     self.pad_name = n;
@@ -384,6 +394,7 @@ impl App {
                     self.open_menu(c, menu::Origin::Controller(previous))
                 }
                 pad::Msg::Key(key) => self.nav(c, key),
+                pad::Msg::SettingsKey(_) => {}
                 pad::Msg::Raw(mask) => {
                     if let Some(m) = self.record.as_mut() {
                         *m |= mask;
@@ -450,6 +461,50 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _: &Context, input: &mut egui::RawInput) {
+        let settings =
+            self.tab == 3 && !self.setup && !self.hidden && self.menu.is_none() && input.focused;
+        if self.pad_settings != settings {
+            self.pad_settings = settings;
+            let _ = self.pad.tx.send(pad::Cmd::Settings(settings));
+        }
+        let mut keys = 0;
+        for message in self.pad.rx.try_iter() {
+            match message {
+                pad::Msg::SettingsKey(mask) if settings => keys |= mask,
+                pad::Msg::SettingsKey(_) => {}
+                _ => self.pad_messages.push(message),
+            }
+        }
+        if keys != 0
+            && !self
+                .pad_messages
+                .iter()
+                .any(|message| matches!(message, pad::Msg::Open(_)))
+        {
+            for (mask, key) in [
+                (pad::UP, Key::ArrowUp),
+                (pad::DOWN, Key::ArrowDown),
+                (pad::LEFT, Key::ArrowLeft),
+                (pad::RIGHT, Key::ArrowRight),
+                (1, Key::Enter),
+                (2, Key::Escape),
+            ] {
+                if keys & mask != 0 {
+                    for pressed in [true, false] {
+                        input.events.push(Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
         [0.; 4]
     }
@@ -516,7 +571,7 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     }
-    journal::init();
+
     let (devices, endpoints, live) = inventory_now();
     let store = file("profiles.json");
     let mut cfg = Config::read(&store).unwrap_or_else(|_| {
@@ -532,6 +587,26 @@ fn main() -> eframe::Result<()> {
                 .all(|p| display::validate(&p.screens).is_ok());
         x
     });
+    if !store.exists() && !file("settings").exists() {
+        let proposed = storage::offered_channel();
+        if proposed != updates::Channel::Main {
+            let warning = format!(
+                "Копия NexPad предлагает канал «{}». Возможны ошибки и недоступные функции. Выбрать этот канал обновлений? Установка выполняется отдельно.",
+                proposed.label()
+            );
+            if shell::message(&warning, true) == 6 {
+                cfg.channel = proposed;
+            }
+            if let Err(error) = cfg.save(&store) {
+                shell::message(
+                    &format!("Не удалось сохранить выбор канала. {error}"),
+                    false,
+                );
+                return Ok(());
+            }
+        }
+    }
+    journal::init(cfg.log_policy);
     let setup = !cfg.ready;
     let history = updated || (!cfg.last_version.is_empty() && cfg.last_version != VERSION);
     let saved = cfg.clone();
@@ -627,6 +702,8 @@ fn main() -> eframe::Result<()> {
                 active: None,
                 steam_changed: false,
                 pad,
+                pad_messages: Vec::new(),
+                pad_settings: false,
                 pad_name,
                 ps,
                 battery,
@@ -657,6 +734,7 @@ fn main() -> eframe::Result<()> {
                 channel_prompt: None,
                 releases_checked: None,
                 releases_error: false,
+                notes_channel: None,
                 downgrade_prompt: None,
                 feedback_category: 0,
                 shared_log: Ok(String::new()),

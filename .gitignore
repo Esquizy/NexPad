@@ -9,4 +9,10 @@
 profiles*.json
 NexPad.json
 NexPad-diagnostics.txt
+/NexPad/
+/data/
+NexPad.channel
+NexPad.data-root*.json
+log-folder.json
+owned-files.json
 *.log

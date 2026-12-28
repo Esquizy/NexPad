@@ -169,26 +169,49 @@ pub fn close(h: usize) {
 }
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+fn startup_command(exe: &std::path::Path) -> String {
+    format!("\"{}\" --tray", exe.display())
+}
+
 pub fn registered() -> bool {
     use winreg::{enums::*, RegKey};
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(RUN)
-        .and_then(|k| k.get_value::<String, _>("NexPad"))
-        .is_ok()
+        .and_then(|key| key.get_value::<String, _>("NexPad"))
+        .is_ok_and(|value| value == startup_command(&exe))
 }
+
 pub fn startup(enable: bool) -> std::io::Result<()> {
     use winreg::{enums::*, RegKey};
-    let key = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN)?.0;
+
+    let user = RegKey::predef(HKEY_CURRENT_USER);
     if enable {
-        key.set_value(
-            "NexPad",
-            &format!("\"{}\" --tray", std::env::current_exe()?.display()),
-        )
+        let exe = std::env::current_exe()?;
+        let command = startup_command(&exe);
+        let key = user.create_subkey(RUN)?.0;
+        match key.get_value::<String, _>("NexPad") {
+            Ok(existing) if existing != command => {
+                return Err(std::io::Error::other(
+                    "В автозапуске уже зарегистрирована другая копия NexPad",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                key.set_value("NexPad", &command)?
+            }
+            Err(error) => return Err(error),
+        }
+        crate::storage::record_autostart(Some(exe));
     } else if registered() {
-        key.delete_value("NexPad")
-    } else {
-        Ok(())
+        user.open_subkey_with_flags(RUN, KEY_SET_VALUE)?
+            .delete_value("NexPad")?;
+        crate::storage::record_autostart(None);
     }
+    Ok(())
 }
 pub fn shortcut(directory: Option<&std::path::Path>) -> windows::core::Result<()> {
     use windows::{
@@ -215,7 +238,14 @@ pub fn shortcut(directory: Option<&std::path::Path>) -> windows::core::Result<()
             }
             dest = dir.join(format!("NexPad ({i}).lnk"))
         }
-        persist.Save(&HSTRING::from(dest.as_os_str()), true)
+        if dest.exists() {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x80070050_u32 as i32,
+            )));
+        }
+        link.SetRelativePath(&HSTRING::from(dest.as_os_str()), 0)?;
+        persist.Save(&HSTRING::from(dest.as_os_str()), true)?;
+        crate::storage::record(&dest, "shortcut").map_err(windows::core::Error::from)
     }
 }
 pub fn dialog(save: bool, diagnostic: bool) -> Option<std::path::PathBuf> {
@@ -330,6 +360,47 @@ pub fn message(text: &str, question: bool) -> i32 {
             flags,
         )
     }
+}
+
+pub fn storage_choice(root: &std::path::Path) -> i32 {
+    use windows_sys::Win32::UI::Controls::*;
+
+    let title = wide("NexPad");
+    let heading = wide("Где хранить NexPad?");
+    let body = wide("Программа, профили и журналы по умолчанию хранятся в одной папке.");
+    let here = wide(&format!("Использовать здесь\n{}", root.display()));
+    let other = wide("Выбрать папку…\nУкажите единый каталог программы и данных.");
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: IDYES,
+            pszButtonText: here.as_ptr(),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: IDNO,
+            pszButtonText: other.as_ptr(),
+        },
+    ];
+    let mut button = 0;
+    let mut config: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
+    config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
+    config.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION;
+    config.pszWindowTitle = title.as_ptr();
+    config.pszMainInstruction = heading.as_ptr();
+    config.pszContent = body.as_ptr();
+    config.cButtons = buttons.len() as u32;
+    config.pButtons = buttons.as_ptr();
+    config.nDefaultButton = IDYES;
+    let result = unsafe { TaskDialogIndirect(&config, &mut button, null_mut(), null_mut()) };
+    if result < 0 {
+        return message(
+            &format!(
+                "Где хранить NexPad?\n\nДа — использовать здесь: {}\nНет — выбрать папку.",
+                root.display()
+            ),
+            true,
+        );
+    }
+    button
 }
 
 pub fn choose_folder(title: &str) -> Option<std::path::PathBuf> {

@@ -72,13 +72,28 @@ fn main() {
         .copied()
         .collect::<Vec<_>>();
     fs::write(out.join("icon.bin"), img).unwrap();
+    let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+    <dependency>
+        <dependentAssembly>
+            <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"
+                version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+        </dependentAssembly>
+    </dependency>
+</assembly>"#;
     if env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc" {
         winres::WindowsResource::new()
             .set_icon(path.to_str().unwrap())
+            .set_manifest(manifest)
             .compile()
             .unwrap();
     } else {
-        fs::write(out.join("icon.rc"), "1 ICON \"NexPad.ico\"").unwrap();
+        fs::write(out.join("nexpad.manifest"), manifest).unwrap();
+        fs::write(
+            out.join("icon.rc"),
+            "1 ICON \"NexPad.ico\"\n1 24 \"nexpad.manifest\"",
+        )
+        .unwrap();
         assert!(Command::new("windres")
             .current_dir(&out)
             .args(["--preprocessor=cat", "icon.rc", "-o", "icon.o"])

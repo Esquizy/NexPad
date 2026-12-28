@@ -42,12 +42,14 @@ pub enum Msg {
     Progress(f32),
     Open(Option<crate::shell::PreviousWindow>),
     Key(u32),
+    SettingsKey(u32),
     Raw(u32),
     Disconnected,
 }
 pub enum Cmd {
     Config(u32, u32),
     Menu(bool),
+    Settings(bool),
     Record(bool),
     Rumble,
 }
@@ -292,6 +294,7 @@ pub fn listen(want: u32, delay: u32) -> Pad {
         let mut samples = Vec::with_capacity(8);
         let mut effect = None;
         let mut previous_info = None;
+        let mut settings_input = Input::default();
         let mut retry = 0;
         log(&format!(
             "INFO gamepad listening buttons={} hold_ms={}",
@@ -311,7 +314,9 @@ pub fn listen(want: u32, delay: u32) -> Pad {
                             delay * 100
                         ));
                     }
+                    Cmd::Settings(visible) => settings_input.menu(visible),
                     Cmd::Menu(b) => {
+                        settings_input.reset();
                         input.menu(b);
                         log(if b {
                             "INFO gamepad menu acknowledged"
@@ -388,6 +393,20 @@ pub fn listen(want: u32, delay: u32) -> Pad {
                         break;
                     }
                 }
+                if settings_input.menu
+                    && !input.menu
+                    && !input.record
+                    && input.pending.is_none()
+                    && !matches_chord(sample.keys, want)
+                {
+                    if let Some(Msg::Key(key)) = settings_input.sample(sample, want, delay, now) {
+                        if send.send(Msg::SettingsKey(key)).is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    settings_input.reset();
+                }
                 if let Some(mut msg) = input.sample(sample, want, delay, now) {
                     let open = matches!(msg, Msg::Open(_));
                     if let Msg::Open(ref mut previous) = msg {
@@ -415,6 +434,8 @@ pub fn listen(want: u32, delay: u32) -> Pad {
             } else if input.owner.is_some() {
                 input = Input::default();
                 previous_info = None;
+                settings_input.reset();
+                settings_input.owner = None;
                 if send.send(Msg::Disconnected).is_err() {
                     break;
                 }

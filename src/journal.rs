@@ -1,134 +1,398 @@
+use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::Path,
-    sync::{Mutex, RwLock},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
-static LOCK: Mutex<()> = Mutex::new(());
-static LOG_FOLDER: RwLock<Option<std::path::PathBuf>> = RwLock::new(None);
+use windows_sys::Win32::Storage::FileSystem::{
+    FileDispositionInfo, SetFileInformationByHandle, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+};
 
-pub fn folder() -> std::path::PathBuf {
-    LOG_FOLDER
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
-        .unwrap_or_else(|| crate::file("logs"))
+const MIB: u64 = 1024 * 1024;
+const DAY: u64 = 24 * 60 * 60;
+const PREFIX: &str = "NexPad-journal-";
+const MAX_EXPORT: u64 = 5 * MIB - 1;
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Policy {
+    pub days: u32,
+    pub file_mib: u32,
+    pub total_mib: u32,
 }
 
-pub fn change_folder(target: &Path) -> std::io::Result<()> {
-    let _guard = LOCK
-        .lock()
-        .map_err(|_| std::io::Error::other("journal lock poisoned"))?;
-    crate::storage::verify_writable(target)?;
-    let source = folder();
-    if !source.is_dir() && source != crate::file("logs") {
-        return Err(std::io::Error::other("Исходная папка журналов недоступна"));
-    }
-    if source.canonicalize().ok().as_deref() == Some(target.canonicalize()?.as_path()) {
-        return Ok(());
-    }
-    for name in ["NexPad.log", "NexPad.1.log", "NexPad.2.log", "NexPad.3.log"] {
-        let log = source.join(name);
-        if log.is_file() {
-            crate::storage::copy_new(&log, &target.join(name))?;
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            days: 7,
+            file_mib: 1,
+            total_mib: 16,
         }
     }
-    let bytes = serde_json::to_vec(target)?;
-    let settings = crate::file("log-folder.json");
-    let staged = settings.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&staged, bytes)?;
-    fs::rename(&staged, settings)?;
-    *LOG_FOLDER
-        .write()
-        .unwrap_or_else(|error| error.into_inner()) = Some(target.to_owned());
+}
+
+impl Policy {
+    pub fn bounded(self) -> Self {
+        let file_mib = self.file_mib.clamp(1, 16);
+        Self {
+            days: self.days.clamp(1, 30),
+            file_mib,
+            total_mib: self.total_mib.clamp(file_mib * 2, 128),
+        }
+    }
+}
+
+struct Journal {
+    folder: PathBuf,
+    policy: Policy,
+    active: Option<String>,
+}
+
+static JOURNAL: Mutex<Option<Journal>> = Mutex::new(None);
+
+fn epoch(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn directory(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() || path.parent().is_none() {
+        return Err(io::Error::other("Выберите отдельную папку журналов"));
+    }
+    for dir in path.ancestors() {
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("Путь к журналам содержит перенаправление"));
+        }
+    }
     Ok(())
 }
 
-const LIMIT: u64 = 1024 * 1024;
-fn append(dir: &Path, line: &str) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let p = dir.join("NexPad.log");
-    if p.metadata().is_ok_and(|m| m.len() >= LIMIT) {
-        for i in (0..3).rev() {
-            let from = if i == 0 {
-                p.clone()
-            } else {
-                dir.join(format!("NexPad.{i}.log"))
-            };
-            if from.exists() {
-                fs::rename(from, dir.join(format!("NexPad.{}.log", i + 1)))?
-            }
+#[derive(Clone)]
+struct Entry {
+    name: String,
+    created: u64,
+    size: u64,
+}
+
+fn signature(name: &str) -> String {
+    format!("NexPad journal v1 · {name}\n")
+}
+
+fn identified(file: &mut File, name: &str) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(false);
+    }
+    let marker = signature(name);
+    let mut buffer = vec![0; marker.len()];
+    match file.read_exact(&mut buffer) {
+        Ok(()) => Ok(buffer == marker.as_bytes()),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_log(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+fn entries(folder: &Path) -> io::Result<Vec<Entry>> {
+    directory(folder)?;
+    let mut entries = Vec::new();
+    for item in fs::read_dir(folder)? {
+        let item = item?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        let Some((created, unique)) = name
+            .strip_prefix(PREFIX)
+            .and_then(|name| name.strip_suffix(".log"))
+            .and_then(|name| name.split_once('-'))
+        else {
+            continue;
+        };
+        let Ok(created) = created.parse::<u64>() else {
+            continue;
+        };
+        if unique.parse::<u128>().is_err() {
+            continue;
+        }
+        let Ok(mut file) = open_log(&item.path()) else {
+            continue;
+        };
+        if identified(&mut file, &name)? {
+            entries.push(Entry {
+                name,
+                created,
+                size: file.metadata()?.len(),
+            });
         }
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(p)?;
-    writeln!(f, "{}", line.replace(['\r', '\n'], " "))
+    entries.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.name.cmp(&b.name)));
+    Ok(entries)
 }
+
+fn remove_closed(folder: &Path, name: &str) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+
+    let mut file = OpenOptions::new()
+        .access_mode(GENERIC_READ | 0x0001_0000) // DELETE
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(folder.join(name))?;
+    if !identified(&mut file, name)? {
+        return Err(io::Error::other("Файл журнала был заменён"));
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+impl Journal {
+    fn append(&mut self, line: &str, time: SystemTime) -> io::Result<()> {
+        let now = epoch(time);
+        let line = line.replace(['\r', '\n'], " ");
+        let entry_size = line.len() as u64 + 1;
+        let existing = entries(&self.folder)?;
+        let file_limit = u64::from(self.policy.file_mib) * MIB;
+        let disk_limit = u64::from(self.policy.total_mib) * MIB;
+        let max_age = u64::from(self.policy.days) * DAY;
+        let active = existing
+            .iter()
+            .find(|e| self.active.as_ref() == Some(&e.name))
+            .filter(|e| now.saturating_sub(e.created) < DAY && e.size + entry_size <= file_limit);
+        let new_name = format!(
+            "{PREFIX}{now}-{}.log",
+            time.duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let name = active.map_or(new_name.as_str(), |e| e.name.as_str());
+        let marker = signature(name);
+        let new_bytes = if active.is_none() {
+            entry_size + marker.len() as u64
+        } else {
+            entry_size
+        };
+        if new_bytes > file_limit {
+            return Err(io::Error::other("Запись журнала слишком велика"));
+        }
+
+        let mut used = existing.iter().map(|e| e.size).sum::<u64>();
+        for entry in &existing {
+            if entry.name != name
+                && (now.saturating_sub(entry.created) >= max_age || used + new_bytes > disk_limit)
+                && remove_closed(&self.folder, &entry.name).is_ok()
+            {
+                used -= entry.size;
+                if crate::storage::initialized() {
+                    crate::storage::forget(&self.folder.join(&entry.name));
+                }
+            }
+        }
+        if used + new_bytes > disk_limit {
+            return Err(io::Error::other("Достигнут общий лимит журналов"));
+        }
+
+        let path = self.folder.join(name);
+        let mut options = OpenOptions::new();
+        options
+            .append(true)
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if active.is_none() {
+            options.create_new(true);
+        }
+        let mut file = options.open(&path)?;
+        if active.is_none() {
+            file.write_all(marker.as_bytes())?;
+        } else if !identified(&mut file, name)? {
+            return Err(io::Error::other("Файл журнала был заменён"));
+        }
+        writeln!(file, "{line}")?;
+        self.active = Some(name.to_owned());
+        if active.is_none() && crate::storage::initialized() {
+            let _ = crate::storage::record(&path, "journal");
+        }
+        Ok(())
+    }
+}
+
+pub fn folder() -> PathBuf {
+    JOURNAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(|| crate::file("logs"), |state| state.folder.clone())
+}
+
+pub fn copy_default_logs(from: &Path, to: &Path) -> io::Result<Vec<String>> {
+    let _guard = JOURNAL
+        .lock()
+        .map_err(|_| io::Error::other("Журнал занят"))?;
+    let inventory = entries(from)?;
+    crate::storage::verify_writable(to)?;
+    directory(to)?;
+    let mut names = Vec::new();
+    for item in inventory {
+        crate::storage::copy_new(&from.join(&item.name), &to.join(&item.name))?;
+        names.push(item.name);
+    }
+    Ok(names)
+}
+
+pub fn set_policy(policy: Policy) {
+    if let Some(state) = JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        state.policy = policy.bounded();
+    }
+}
+
+pub fn change_folder(target: &Path) -> io::Result<()> {
+    let mut guard = JOURNAL
+        .lock()
+        .map_err(|_| io::Error::other("Журнал занят"))?;
+    let state = guard
+        .as_mut()
+        .ok_or_else(|| io::Error::other("Журнал недоступен"))?;
+    directory(target)?;
+    if state.folder.canonicalize().ok().as_deref() == Some(target.canonicalize()?.as_path()) {
+        return Ok(());
+    }
+    crate::storage::verify_writable(target)?;
+    let inventory = entries(&state.folder)?;
+    let mut created = Vec::new();
+    let result = (|| {
+        for entry in inventory {
+            let from = state.folder.join(&entry.name);
+            let to = target.join(&entry.name);
+            crate::storage::copy_new(&from, &to)?;
+            created.push(entry.name);
+        }
+        let bytes = serde_json::to_vec(target)?;
+        let settings = crate::file("log-folder.json");
+        let staged = settings.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&staged, bytes)?;
+        fs::rename(&staged, settings)
+    })();
+    if let Err(error) = result {
+        for name in created {
+            let _ = remove_closed(target, &name);
+        }
+        return Err(error);
+    }
+    for name in created {
+        let _ = crate::storage::record(&target.join(name), "journal");
+    }
+    let _ = crate::storage::record(&crate::file("log-folder.json"), "settings");
+    state.folder = target.to_owned();
+    state.active = None;
+    Ok(())
+}
+
 pub fn log(msg: &str) {
-    let Ok(_guard) = LOCK.try_lock() else { return };
-    let mut t = unsafe { std::mem::zeroed() };
-    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTime(&mut t) };
-    let _ = append(
-        &folder(),
-        &format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z [{}] {}",
-            t.wYear,
-            t.wMonth,
-            t.wDay,
-            t.wHour,
-            t.wMinute,
-            t.wSecond,
-            t.wMilliseconds,
-            std::process::id(),
-            msg
-        ),
-    );
-}
-pub fn init() {
-    if let Ok(bytes) = fs::read(crate::file("log-folder.json")) {
-        if let Ok(path) = serde_json::from_slice::<std::path::PathBuf>(&bytes) {
-            if path.is_absolute() {
-                *LOG_FOLDER
-                    .write()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(path);
-            }
-        }
+    let Ok(mut guard) = JOURNAL.try_lock() else {
+        return;
+    };
+    let Some(state) = guard.as_mut() else { return };
+    let time = SystemTime::now();
+    if !state.folder.is_dir() {
+        return;
     }
+    let _ = state.append(&format!("{} [NexPad] {msg}", epoch(time)), time);
+}
+
+pub fn init(policy: Policy) {
+    let configured = fs::read(crate::file("log-folder.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PathBuf>(&bytes).ok())
+        .filter(|path| path.is_absolute());
+    let folder = configured.unwrap_or_else(|| {
+        let path = crate::file("logs");
+        if directory(crate::storage::data()).is_ok() {
+            let _ = fs::create_dir(&path);
+        }
+        path
+    });
+    *JOURNAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Journal {
+        folder,
+        policy: policy.bounded(),
+        active: None,
+    });
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
-        if let Some(l) = p.location() {
+        if let Some(location) = p.location() {
             log(&format!(
                 "ERROR panic {}:{}",
-                Path::new(l.file())
+                Path::new(location.file())
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy(),
-                l.line()
-            ))
+                location.line()
+            ));
         }
         original(p);
     }));
     log(&format!("INFO startup v{}", env!("CARGO_PKG_VERSION")));
 }
+
 #[test]
-fn rotates_and_sanitizes() {
-    let d = std::env::temp_dir().join(format!(
-        "nexpad-test-{}-{}",
+fn rotates_owned_logs_and_preserves_foreign_files() {
+    let now = SystemTime::now();
+    let root = std::env::temp_dir().join(format!(
+        "nexpad-log-test-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        now.duration_since(UNIX_EPOCH).unwrap().as_nanos()
     ));
-    for _ in 0..5 {
-        append(&d, &"x".repeat(LIMIT as usize)).unwrap()
-    }
-    append(&d, "ok\nnext").unwrap();
-    assert_eq!(
-        fs::read_to_string(d.join("NexPad.log")).unwrap(),
-        "ok next\n"
-    );
-    assert_eq!(fs::read_dir(&d).unwrap().count(), 4);
-    fs::remove_dir_all(d).unwrap()
+    fs::create_dir(&root).unwrap();
+    let foreign = root.join(format!("{PREFIX}1-1.log"));
+    fs::write(&foreign, "Чужой файл").unwrap();
+    let mut journal = Journal {
+        folder: root.clone(),
+        policy: Policy {
+            days: 1,
+            file_mib: 1,
+            total_mib: 2,
+        },
+        active: None,
+    };
+    journal.append(&"x".repeat(900_000), now).unwrap();
+    journal
+        .append(
+            &"y".repeat(900_000),
+            now + std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+    journal
+        .append("ok\nnext", now + std::time::Duration::from_secs(DAY + 2))
+        .unwrap();
+    let owned = entries(&root).unwrap();
+    assert_eq!(owned.len(), 1);
+    assert!(fs::read_to_string(root.join(&owned[0].name))
+        .unwrap()
+        .ends_with("ok next\n"));
+    assert_eq!(fs::read_to_string(foreign).unwrap(), "Чужой файл");
+    fs::remove_dir_all(root).unwrap();
 }
 
 const SHAREABLE_EVENTS: &[&str] = &[
@@ -161,25 +425,45 @@ fn shareable_event(line: &str) -> &'static str {
         .unwrap_or("Подробности события скрыты")
 }
 
-pub fn shareable_latest() -> std::io::Result<String> {
-    use std::io::Read;
-
-    let _guard = LOCK
+pub fn shareable_latest() -> io::Result<String> {
+    let guard = JOURNAL
         .lock()
-        .map_err(|_| std::io::Error::other("journal lock poisoned"))?;
-    let path = folder().join("NexPad.log");
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(error) => return Err(error),
-    };
-    let mut bytes = Vec::new();
-    file.take(LIMIT).read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes)
-        .lines()
-        .map(shareable_event)
-        .collect::<Vec<_>>()
-        .join("\n"))
+        .map_err(|_| io::Error::other("Журнал занят"))?;
+    let state = guard
+        .as_ref()
+        .ok_or_else(|| io::Error::other("Журнал недоступен"))?;
+    let inventory = entries(&state.folder)?;
+    let mut remaining = MAX_EXPORT / 4;
+    let mut fragments = Vec::new();
+    for entry in inventory.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let mut file = open_log(&state.folder.join(&entry.name))?;
+        if !identified(&mut file, &entry.name)? {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        file.take(remaining).read_to_end(&mut bytes)?;
+        remaining -= bytes.len() as u64;
+        fragments.push(
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(shareable_event)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    fragments.reverse();
+    let mut output = fragments.join("\n");
+    if output.len() as u64 > MAX_EXPORT {
+        let mut boundary = MAX_EXPORT as usize;
+        while !output.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        output.truncate(boundary);
+    }
+    Ok(output)
 }
 
 #[test]
