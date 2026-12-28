@@ -30,12 +30,24 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/test'
         shell: pwsh
         run: |
-          choco install innosetup --version=6.4.3 --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            choco install innosetup --version=6.7.1 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::error::Inno Setup 6.7.1 installation failed with exit code $LASTEXITCODE."
+              exit $LASTEXITCODE
+            }
+          }
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'ISCC.exe missing after Inno Setup installation' }
+          Write-Output "Using ISCC $((Get-Item -LiteralPath $iscc).VersionInfo.FileVersion)"
           $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           if ($LASTEXITCODE -ne 0) { throw 'Could not read package version' }
-          .\packaging\package.ps1 -Exe .\NexPad.exe -OutputDirectory .\target\packages-test -Version "$version-test.0" -Commit $env:GITHUB_SHA -Channel test -Iscc $iscc
+          try {
+            .\packaging\package.ps1 -Exe .\NexPad.exe -OutputDirectory .\target\packages-test -Version "$version-test.0" -Commit $env:GITHUB_SHA -Channel test -Iscc $iscc
+          } catch {
+            Write-Output "::error::Experimental packaging failed: $($_.Exception.Message)"
+            throw
+          }
       - name: Verify Setup in a temporary fixture
         if: github.event_name == 'push' && github.ref == 'refs/heads/test'
         shell: pwsh
@@ -46,6 +58,7 @@ jobs:
           foreach ($asset in $manifest.assets) {
             $file = Get-Item -LiteralPath (Join-Path $package $asset.name)
             if ($file.Length -ne $asset.bytes -or (Get-FileHash -LiteralPath $file.FullName).Hash -ine $asset.sha256) { throw "Invalid asset: $($asset.name)" }
+            Write-Output "::notice title=Experimental asset::$($asset.name) SHA256 $($asset.sha256)"
           }
           $root = Join-Path $env:RUNNER_TEMP ('Проверка NexPad ' + [guid]::NewGuid())
           if (Test-Path -LiteralPath $root) { throw 'Fixture already exists' }
