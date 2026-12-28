@@ -6,7 +6,7 @@ NexPad переключает рабочий стол, звук и микроф�
 
 - [Стабильная](https://github.com/Esquizy/NexPad/releases/tag/v0.2.2)
 - [Предрелизная](https://github.com/Esquizy/NexPad/releases/tag/v0.2.2-dev.10)
-- [Экспериментальная](https://github.com/Esquizy/NexPad/actions?query=branch%3Atest) — проверенный артефакт пока недоступен. Для загрузки из Actions требуется вход в GitHub. Артефакты доступны до окончания срока хранения.
+- [Экспериментальная](https://github.com/Esquizy/NexPad/actions/runs/52382745733) — 0.2.4-test.0, артефакт NexPad-Experimental для коммита dc89fce. Для загрузки из Actions требуется вход в GitHub. Срок хранения истекает 28 марта 2027 года.
 
 ## Первый запуск
 
