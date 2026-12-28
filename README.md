@@ -47,3 +47,7 @@ NexPad опрашивает Xbox-совместимые геймпады чер�
 ## Сборка
 
 Rust stable, Windows x64, MSVC и Windows SDK. Запустите cargo fmt --check, cargo test --locked, затем cargo build --release --locked. Результат находится в target/release/nexpad.exe. Правила совместной работы описаны в [AGENTS.md](AGENTS.md), план проверки в [TASKS.md](TASKS.md).
+
+## Визуальный архив и архитектура
+
+[Текущий интерфейс, макеты, команда и карта проекта](docs/README.md).
