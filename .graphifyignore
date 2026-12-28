@@ -15,3 +15,6 @@ scripts/update-graph.ps1
 profiles*.json
 NexPad.json
 NexPad-diagnostics.txt
+
+.nexpad-tools/
+scripts/context-mode-safe-server.mjs

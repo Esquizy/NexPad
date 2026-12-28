@@ -2,6 +2,10 @@
 param([string]$GraphifyExe = $env:NEXPAD_GRAPHIFY_EXE)
 $ErrorActionPreference = 'Stop'
 if (-not $GraphifyExe) {
+    $localLauncher = Join-Path (Split-Path -Parent $PSScriptRoot) '.nexpad-tools\graphify.cmd'
+    if (Test-Path -LiteralPath $localLauncher) { $GraphifyExe = $localLauncher }
+}
+if (-not $GraphifyExe) {
     $cmd = Get-Command graphify -ErrorAction SilentlyContinue
     if (-not $cmd) { throw 'Graphify not found. Install graphifyy==0.9.137 or pass -GraphifyExe.' }
     $GraphifyExe = $cmd.Source
