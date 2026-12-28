@@ -338,6 +338,105 @@ fn card(u: &mut Ui, i: usize, app: &App, active: bool) -> (bool, bool) {
         .inner
 }
 
+fn release_status(
+    channel: updates::Channel,
+    checking: bool,
+    failed: bool,
+    checked: bool,
+) -> &'static str {
+    if channel == updates::Channel::Test {
+        "Сборка недоступна через обновления"
+    } else if checking {
+        "Проверяем…"
+    } else if failed {
+        "Не удалось загрузить сведения"
+    } else if checked {
+        "В этом канале пока нет выпусков"
+    } else {
+        "Ещё не проверено"
+    }
+}
+
+fn notes_link(
+    u: &mut Ui,
+    channel: updates::Channel,
+    selected: &mut Option<updates::Channel>,
+) -> Response {
+    let response = u
+        .push_id(("release_notes_link", channel.label()), |u| {
+            u.button("Что нового?")
+        })
+        .inner;
+    if response.clicked() {
+        *selected = Some(channel);
+    }
+    response
+}
+
+#[test]
+fn release_status_separates_first_check_pending_empty_and_error() {
+    use updates::Channel::*;
+    for channel in [Main, Dev] {
+        assert_eq!(
+            release_status(channel, false, false, false),
+            "Ещё не проверено"
+        );
+        assert_eq!(release_status(channel, true, true, false), "Проверяем…");
+        assert_eq!(
+            release_status(channel, false, false, true),
+            "В этом канале пока нет выпусков"
+        );
+        assert_eq!(
+            release_status(channel, false, true, true),
+            "Не удалось загрузить сведения"
+        );
+    }
+    assert_eq!(
+        release_status(Test, true, true, true),
+        "Сборка недоступна через обновления"
+    );
+}
+
+#[test]
+fn release_card_buttons_select_their_own_notes() {
+    use updates::Channel::{Dev, Main};
+
+    let context = Context::default();
+    let mut selected = None;
+    let mut run_frame = |events| {
+        let mut centers = [Pos2::ZERO; 2];
+        let _ = context.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |c| {
+                CentralPanel::default().show(c, |u| {
+                    for (idx, channel) in [Main, Dev].into_iter().enumerate() {
+                        box_ui(u, channel.label(), |u| {
+                            centers[idx] = notes_link(u, channel, &mut selected).rect.center();
+                        });
+                    }
+                });
+            },
+        );
+        (centers, selected)
+    };
+    let (centers, _) = run_frame(vec![]);
+    let click = |pos| {
+        [true, false]
+            .map(|pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    assert_eq!(run_frame(click(centers[1])).1, Some(Dev));
+    assert_eq!(run_frame(click(centers[0])).1, Some(Main));
+}
+
 impl App {
     pub fn main_ui(&mut self, c: &Context) {
         let max = c.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -402,14 +501,18 @@ impl App {
                 let prev = self.tab;
                 u.horizontal_wrapped(|u| {
                     u.spacing_mut().item_spacing = vec2(5., 4.);
-                    for (i, key) in ["Режимы", "Профили", "Геймпад", "Настройки", "О приложении"]
-                        .iter()
-                        .enumerate()
-                    {
+                    for (i, key) in [
+                        (0, "Режимы"),
+                        (UPDATES_TAB, "Обновления"),
+                        (1, "Профили"),
+                        (2, "Геймпад"),
+                        (3, "Настройки"),
+                        (4, "О приложении"),
+                    ] {
                         let active = i == self.tab && !self.setup;
                         if u.add(
                             Button::new(
-                                RichText::new(*key)
+                                RichText::new(key)
                                     .size(if small { 13. } else { 15. })
                                     .color(if active { INK } else { SUB }),
                             )
@@ -446,6 +549,7 @@ impl App {
                             1 => self.editor_ui(u),
                             2 => self.controls(u, c),
                             3 => self.settings(u),
+                            UPDATES_TAB => self.update_channels(u),
                             5 | 6 => self.feedback(u),
                             _ => self.about(u),
                         }
@@ -806,6 +910,7 @@ impl App {
     fn update_channels(&mut self, u: &mut Ui) {
         use updates::Channel;
 
+        heading(u, "Обновления");
         box_ui(u, "Канал обновлений", |u| {
             let installed = Channel::installed();
             let version = updates::installed_version();
@@ -813,10 +918,10 @@ impl App {
             u.label(format!("Установлено · {} · v{version}", installed.label()));
             let check_label = if self.checks.is_some() {
                 "Проверка…"
-            } else if self.releases_error {
+            } else if self.releases_error.is_some() {
                 "Повторить"
             } else {
-                "Обновить список"
+                "Проверить обновления"
             };
             if u.add_enabled(
                 self.checks.is_none() && self.install.is_none(),
@@ -826,8 +931,11 @@ impl App {
             {
                 self.checks = Some(updates::check());
             }
-            if self.releases_error {
-                u.colored_label(Color32::LIGHT_RED, "Не удалось загрузить сведения");
+            if self.checks.is_none() {
+                if let Some(error) = &self.releases_error {
+                    u.colored_label(Color32::LIGHT_RED, "Не удалось загрузить сведения")
+                        .on_hover_text(error);
+                }
             }
             if let Some(checked) = self.releases_checked {
                 muted(
@@ -838,6 +946,7 @@ impl App {
                     ),
                 );
             }
+            let mut jump_to_notes = false;
             for channel in Channel::ALL {
                 let latest = self
                     .releases
@@ -861,33 +970,22 @@ impl App {
                                 .and_then(|date| date.get(..10))
                                 .unwrap_or("Дата выпуска недоступна"),
                         );
-                        if let Some(notes) =
-                            release.body.as_deref().filter(|s| !s.trim().is_empty())
-                        {
-                            u.collapsing("Что нового?", |u| {
-                                let summary = notes
-                                    .lines()
-                                    .filter(|line| !line.trim().is_empty())
-                                    .take(6)
-                                    .collect::<Vec<_>>()
-                                    .join(
-                                        "
-",
-                                    );
-                                u.label(summary);
-                                u.collapsing("Полное описание выпуска", |u| {
-                                    u.label(notes);
-                                });
-                            });
-                        } else {
-                            muted(u, "Описание выпуска недоступно");
-                        }
+
                         if !release.compatible() {
                             muted(u, "Эта версия использует прежнее хранилище данных");
                         }
                     } else {
-                        muted(u, "Сборка недоступна");
+                        muted(
+                            u,
+                            release_status(
+                                channel,
+                                self.checks.is_some(),
+                                self.releases_error.is_some(),
+                                self.releases_checked.is_some(),
+                            ),
+                        );
                     }
+                    jump_to_notes |= notes_link(u, channel, &mut self.notes_channel).clicked();
                     if channel != self.cfg.channel
                         && u.add_enabled(self.install.is_none(), Button::new("Сменить канал…"))
                             .clicked()
@@ -898,12 +996,17 @@ impl App {
             }
             u.separator();
             let mut notes_channel = self.notes_channel.unwrap_or(self.cfg.channel);
-            u.label("Что нового?");
+            let history = u.label("Что нового?");
+            if jump_to_notes {
+                history.scroll_to_me(Some(Align::Min));
+            }
             u.horizontal_wrapped(|u| {
                 for channel in Channel::ALL {
-                    if u.selectable_label(notes_channel == channel, channel.label())
-                        .clicked()
-                    {
+                    let tab = u.selectable_label(notes_channel == channel, channel.label());
+                    if jump_to_notes && notes_channel == channel {
+                        tab.request_focus();
+                    }
+                    if tab.clicked() {
                         notes_channel = channel;
                         self.notes_channel = Some(channel);
                     }
@@ -930,7 +1033,8 @@ impl App {
                         Channel::Dev => "Изменения и исправления",
                         Channel::Test => "Изменения, проверка и известные проблемы",
                     };
-                    u.collapsing(description, |u| {
+                    u.label(RichText::new(description).strong());
+                    {
                         let summary = notes
                             .lines()
                             .filter(|line| !line.trim().is_empty())
@@ -938,15 +1042,25 @@ impl App {
                             .collect::<Vec<_>>()
                             .join("\n");
                         u.label(summary);
-                        u.collapsing("Полное описание выпуска", |u| {
-                            u.label(notes);
-                        });
-                    });
+                        egui::CollapsingHeader::new("Полное описание выпуска")
+                            .id_salt(("release_full_notes", notes_channel.label()))
+                            .show(u, |u| {
+                                u.label(notes);
+                            });
+                    }
                 } else {
                     muted(u, "Описание выпуска недоступно");
                 }
             } else {
-                muted(u, "Нет описания доступного выпуска");
+                muted(
+                    u,
+                    release_status(
+                        notes_channel,
+                        self.checks.is_some(),
+                        self.releases_error.is_some(),
+                        self.releases_checked.is_some(),
+                    ),
+                );
             }
             if let Some(target) = self.channel_prompt {
                 let target_release = self.releases.iter().find(|r| r.channel() == Some(target));
@@ -969,10 +1083,10 @@ impl App {
                     warning
                 };
                 let prompt = format!(
-                    "Сейчас · {} · v{version}
+                    "Установлено · {} · v{version}
 Цель · {} · {target_tag}
 {warning}",
-                    self.cfg.channel.label(),
+                    installed.label(),
                     target.label()
                 );
                 match Self::update_confirmation(u.ctx(), "Сменить канал обновлений?", &prompt)
@@ -1073,7 +1187,7 @@ impl App {
 
     fn settings(&mut self, u: &mut Ui) {
         heading(u, "Настройки");
-        self.update_channels(u);
+
         box_ui(u, "Папка данных", |u| {
             let path = storage::data().display().to_string();
             u.label(&path);
@@ -1400,7 +1514,7 @@ impl App {
             u.horizontal_wrapped(|u| {
                 if u.button("Что нового").clicked() {
                     self.history = true;
-                    self.tab = 3
+                    self.tab = UPDATES_TAB
                 }
                 if u.button("Открыть журнал").clicked() {
                     shell::open(&journal::folder().to_string_lossy());

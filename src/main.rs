@@ -66,6 +66,7 @@ use std::sync::{
 };
 use updates::{Release, VERSION};
 type Answer<T> = Receiver<Result<T, String>>;
+const UPDATES_TAB: usize = 7;
 struct App {
     cfg: Config,
     saved: Config,
@@ -116,7 +117,7 @@ struct App {
     history: bool,
     channel_prompt: Option<updates::Channel>,
     releases_checked: Option<Instant>,
-    releases_error: bool,
+    releases_error: Option<String>,
     notes_channel: Option<updates::Channel>,
     downgrade_prompt: Option<Release>,
     feedback_category: usize,
@@ -410,13 +411,19 @@ impl App {
         while let Ok(s) = self.router.rx.try_recv() {
             self.say(s, true)
         }
-        if let Some(res) = self.checks.as_ref().and_then(|r| r.try_recv().ok()) {
+        if let Some(res) = self.checks.as_ref().and_then(|r| match r.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Проверка обновлений прервана".into()))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        }) {
             self.checks = None;
             match res {
                 Ok(r) => {
                     self.releases = r;
                     self.releases_checked = Some(Instant::now());
-                    self.releases_error = false;
+                    self.releases_error = None;
                     let msg = self
                         .releases
                         .iter()
@@ -427,7 +434,7 @@ impl App {
                     log("INFO releases checked")
                 }
                 Err(e) => {
-                    self.releases_error = true;
+                    self.releases_error = Some(e.clone());
                     log("WARN update check failed");
                     self.say(e, true)
                 }
@@ -462,8 +469,11 @@ impl App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _: &Context, input: &mut egui::RawInput) {
-        let settings =
-            self.tab == 3 && !self.setup && !self.hidden && self.menu.is_none() && input.focused;
+        let settings = matches!(self.tab, 3 | UPDATES_TAB)
+            && !self.setup
+            && !self.hidden
+            && self.menu.is_none()
+            && input.focused;
         if self.pad_settings != settings {
             self.pad_settings = settings;
             let _ = self.pad.tx.send(pad::Cmd::Settings(settings));
@@ -716,7 +726,7 @@ fn main() -> eframe::Result<()> {
                 opening,
                 init: false,
                 icon,
-                tab: if history { 3 } else { 0 },
+                tab: if history { UPDATES_TAB } else { 0 },
                 edit: 0,
                 setup,
                 wizard,
@@ -733,7 +743,7 @@ fn main() -> eframe::Result<()> {
                 history,
                 channel_prompt: None,
                 releases_checked: None,
-                releases_error: false,
+                releases_error: None,
                 notes_channel: None,
                 downgrade_prompt: None,
                 feedback_category: 0,
