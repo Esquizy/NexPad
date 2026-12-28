@@ -30,7 +30,7 @@ fn inventory() {
     }
     let v = display::devices().unwrap();
     let a = audio::list().unwrap();
-    let c = config::Config::detect(&v, &a);
+    let c = config::Config::detect(&v, &a, "");
     println!(
         "screens {} audio {} active {} mic {} chord {}",
         v.len(),
@@ -112,7 +112,10 @@ struct App {
     download: Arc<AtomicU32>,
     releases: Vec<Release>,
     history: bool,
-    channel_prompt: bool,
+    channel_prompt: Option<updates::Channel>,
+    releases_checked: Option<Instant>,
+    releases_error: bool,
+    downgrade_prompt: Option<Release>,
     feedback_category: usize,
     shared_log: Result<String, String>,
 }
@@ -187,9 +190,7 @@ impl App {
     }
     fn scan(&mut self) {
         let (d, a, l) = inventory_now();
-        if !d.is_empty() {
-            self.devices = d
-        }
+        self.devices = d;
         self.endpoints = a;
         self.live = l;
         self.current = [audio::current(false), audio::current(true)];
@@ -403,16 +404,19 @@ impl App {
             match res {
                 Ok(r) => {
                     self.releases = r;
+                    self.releases_checked = Some(Instant::now());
+                    self.releases_error = false;
                     let msg = self
                         .releases
                         .iter()
-                        .find(|v| v.available(self.cfg.dev))
+                        .find(|v| v.available(self.cfg.channel))
                         .map(|v| format!("Доступна версия {}", v.tag_name))
-                        .unwrap_or("Установлена актуальная версия".into());
+                        .unwrap_or("Для выбранного канала нет доступной установки".into());
                     self.say(msg, false);
                     log("INFO releases checked")
                 }
                 Err(e) => {
+                    self.releases_error = true;
                     log("WARN update check failed");
                     self.say(e, true)
                 }
@@ -520,7 +524,8 @@ fn main() -> eframe::Result<()> {
             let _ = fs::copy(&store, file("profiles-invalid.json"));
             log("WARN invalid preferences preserved")
         }
-        let mut x = Config::detect(&devices, &endpoints);
+        let legacy = fs::read_to_string(file("settings")).unwrap_or_default();
+        let mut x = Config::detect(&devices, &endpoints, &legacy);
         x.ready = file("settings").exists()
             && x.profiles
                 .iter()
@@ -649,7 +654,10 @@ fn main() -> eframe::Result<()> {
                 download: Default::default(),
                 releases: vec![],
                 history,
-                channel_prompt: false,
+                channel_prompt: None,
+                releases_checked: None,
+                releases_error: false,
+                downgrade_prompt: None,
                 feedback_category: 0,
                 shared_log: Ok(String::new()),
             };

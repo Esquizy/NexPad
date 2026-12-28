@@ -65,7 +65,7 @@ fn screens(
         list.remove(i);
         config::align(list)
     }
-    for d in devices {
+    for (number, d) in devices.iter().enumerate() {
         let index = list.iter().position(|s| s.id == d.id);
         let mut selected = index.is_some();
         let label = aliases
@@ -73,7 +73,9 @@ fn screens(
             .filter(|a| !a.is_empty())
             .unwrap_or(&d.label);
         u.horizontal_wrapped(|u| {
-            if u.checkbox(&mut selected, label).changed() {
+            if u.checkbox(&mut selected, format!("{} · {label}", number + 1))
+                .changed()
+            {
                 if let Some(i) = index {
                     list.remove(i);
                 } else {
@@ -242,6 +244,9 @@ impl App {
     pub fn wizard_ui(&mut self, u: &mut Ui) {
         heading(u, "Настройка устройств");
         muted(u,"Создайте четыре базовых профиля. Вы сможете изменить их позже. Экраны и звук сейчас не переключатся.");
+        if u.button("Обновить список экранов").clicked() {
+            self.scan();
+        }
         box_ui(u, "Мониторы ПК", |u| {
             screens(u, &mut self.wizard.home, &self.devices, &self.cfg.aliases);
             if u.button("Использовать текущий рабочий стол").clicked()

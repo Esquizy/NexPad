@@ -479,7 +479,7 @@ impl App {
                                     SOFT
                                 })
                                 .stroke(if active {
-                                    Stroke::new(2., MINT_ACCENT)
+                                    Stroke::new(2.0_f32, MINT_ACCENT)
                                 } else {
                                     Stroke::NONE
                                 })

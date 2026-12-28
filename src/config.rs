@@ -1,7 +1,6 @@
 use crate::{
     audio::{self, Endpoint},
     display::{self, Device, Screen},
-    file,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -74,7 +73,7 @@ pub struct Config {
     pub restore_steam: bool,
     pub recover: bool,
     pub auto_update: bool,
-    pub dev: bool,
+    pub channel: crate::updates::Channel,
     pub geometry: Option<[f32; 4]>,
     pub last_version: String,
 }
@@ -104,7 +103,7 @@ impl Default for Config {
             restore_steam: true,
             recover: false,
             auto_update: false,
-            dev: false,
+            channel: Default::default(),
             geometry: None,
             last_version: String::new(),
         }
@@ -208,8 +207,7 @@ impl Config {
         }
         c
     }
-    pub fn detect(devices: &[Device], audio: &[Endpoint]) -> Self {
-        let old = fs::read_to_string(file("settings")).unwrap_or_default();
+    pub fn detect(devices: &[Device], audio: &[Endpoint], old: &str) -> Self {
         let mut home = display::active().map(|l| l.screens()).unwrap_or_default();
         let inactive: Vec<_> = devices.iter().filter(|d| d.live.is_none()).collect();
         let tv = if inactive.len() == 1 {

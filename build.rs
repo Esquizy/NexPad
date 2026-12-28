@@ -6,9 +6,12 @@ fn main() {
         "cargo:rustc-env=NP_BUILD={}",
         env::var("GITHUB_RUN_NUMBER").unwrap_or("0".into())
     );
-    if env::var("GITHUB_REF_NAME").as_deref() == Ok("dev") {
-        println!("cargo:rustc-env=NP_CHANNEL=dev");
-    }
+    let channel = match env::var("GITHUB_REF_NAME").as_deref() {
+        Ok("dev") => "dev",
+        Ok("test") => "test",
+        _ => "main",
+    };
+    println!("cargo:rustc-env=NP_CHANNEL={channel}");
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut ico = vec![0u8, 0, 1, 0, 1, 0, 64, 64, 0, 0, 1, 0, 32, 0];

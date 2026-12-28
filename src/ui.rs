@@ -6,29 +6,6 @@ pub const SOFT: Color32 = Color32::from_rgb(39, 45, 47);
 const TEXT: Color32 = Color32::from_rgb(242, 242, 250);
 const SUB: Color32 = Color32::from_rgb(176, 178, 201);
 const LINE: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
-fn ui_channel_confirmation(u: &mut Ui, dev: &mut bool, open: &mut bool) {
-    let (warning, action) = if *dev {
-        (
-            "Переход на Stable может предложить более раннюю совместимую версию.",
-            "Перейти на Stable",
-        )
-    } else {
-        (
-            "Предварительные версии Dev могут содержать ошибки.",
-            "Перейти на Dev",
-        )
-    };
-    u.colored_label(Color32::LIGHT_RED, warning);
-    u.horizontal_wrapped(|u| {
-        if u.button(action).clicked() {
-            *dev = !*dev;
-            *open = false;
-        }
-        if u.button("Отмена").clicked() {
-            *open = false;
-        }
-    });
-}
 
 pub fn style(c: &Context) {
     // Native glyphs for controller symbols and navigation arrows.
@@ -313,7 +290,7 @@ fn card(u: &mut Ui, i: usize, app: &App, active: bool) -> (bool, bool) {
             SOFT
         })
         .stroke(Stroke::new(
-            1.,
+            1.0_f32,
             if active {
                 MINT.gamma_multiply(0.65)
             } else {
@@ -582,17 +559,17 @@ impl App {
                                 u.painter().rect_stroke(
                                     screen,
                                     10,
-                                    Stroke::new(2., MINT),
+                                    Stroke::new(2.0_f32, MINT),
                                     StrokeKind::Inside,
                                 );
                                 let foot = screen.center_bottom() + vec2(0., 10.);
                                 u.painter().line_segment(
                                     [screen.center_bottom(), foot],
-                                    Stroke::new(2., MINT),
+                                    Stroke::new(2.0_f32, MINT),
                                 );
                                 u.painter().line_segment(
                                     [foot - vec2(18., 0.), foot + vec2(18., 0.)],
-                                    Stroke::new(2., MINT),
+                                    Stroke::new(2.0_f32, MINT),
                                 );
                             });
                         }
@@ -811,99 +788,239 @@ impl App {
         });
     }
 
-    fn settings(&mut self, u: &mut Ui) {
-        heading(u, "Настройки");
-        box_ui(u, "Обновления", |u| {
-            u.horizontal_wrapped(|u| {
-                if u.add_enabled(
-                    self.checks.is_none() && self.install.is_none(),
-                    Button::new(if self.checks.is_some() {
-                        "Проверка…"
+    fn start_install(&mut self, release: Release, allow_downgrade: bool) {
+        self.persist();
+        if self.save_error {
+            self.say("Перед установкой сохраните текущие настройки", true);
+            return;
+        }
+        self.download.store(0, Ordering::Relaxed);
+        self.install = Some(updates::install(
+            release,
+            self.cfg.channel,
+            allow_downgrade,
+            self.download.clone(),
+        ));
+    }
+
+    fn update_channels(&mut self, u: &mut Ui) {
+        use updates::Channel;
+
+        box_ui(u, "Канал обновлений", |u| {
+            let installed = Channel::installed();
+            let version = updates::installed_version();
+            u.label(format!("Выбранный канал · {}", self.cfg.channel.label()));
+            u.label(format!("Установлено · {} · v{version}", installed.label()));
+            let check_label = if self.checks.is_some() {
+                "Проверка…"
+            } else if self.releases_error {
+                "Повторить"
+            } else {
+                "Обновить список"
+            };
+            if u.add_enabled(
+                self.checks.is_none() && self.install.is_none(),
+                Button::new(check_label),
+            )
+            .clicked()
+            {
+                self.checks = Some(updates::check());
+            }
+            if self.releases_error {
+                u.colored_label(Color32::LIGHT_RED, "Не удалось загрузить сведения");
+            }
+            if let Some(checked) = self.releases_checked {
+                muted(
+                    u,
+                    format!(
+                        "Последняя успешная проверка · {} мин назад",
+                        checked.elapsed().as_secs() / 60
+                    ),
+                );
+            }
+            for channel in Channel::ALL {
+                let latest = self
+                    .releases
+                    .iter()
+                    .find(|r| r.channel() == Some(channel))
+                    .cloned();
+                box_ui(u, channel.label(), |u| {
+                    if channel == installed {
+                        u.colored_label(MINT, format!("Установлено · v{version}"));
+                    }
+                    if channel == self.cfg.channel {
+                        muted(u, "Выбранный канал");
+                    }
+                    if let Some(release) = &latest {
+                        u.label(&release.tag_name);
+                        muted(
+                            u,
+                            release
+                                .published_at
+                                .as_ref()
+                                .and_then(|date| date.get(..10))
+                                .unwrap_or("Дата выпуска недоступна"),
+                        );
+                        if let Some(notes) =
+                            release.body.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            u.collapsing("Что нового?", |u| {
+                                let summary = notes
+                                    .lines()
+                                    .filter(|line| !line.trim().is_empty())
+                                    .take(6)
+                                    .collect::<Vec<_>>()
+                                    .join(
+                                        "
+",
+                                    );
+                                u.label(summary);
+                                u.collapsing("Полное описание выпуска", |u| {
+                                    u.label(notes);
+                                });
+                            });
+                        } else {
+                            muted(u, "Описание выпуска недоступно");
+                        }
+                        if !release.compatible() {
+                            muted(u, "Эта версия использует прежнее хранилище данных");
+                        }
                     } else {
-                        "Проверить обновления"
-                    }),
-                )
-                .clicked()
-                {
-                    self.checks = Some(updates::check());
-                }
-                if u.button(if self.history {
-                    "Скрыть историю"
+                        muted(u, "Сборка недоступна");
+                    }
+                    if channel != self.cfg.channel
+                        && u.add_enabled(self.install.is_none(), Button::new("Сменить канал…"))
+                            .clicked()
+                    {
+                        self.channel_prompt = Some(channel);
+                    }
+                });
+            }
+            if let Some(target) = self.channel_prompt {
+                let target_release = self.releases.iter().find(|r| r.channel() == Some(target));
+                let target_tag = target_release
+                    .map_or("Версия пока недоступна", |r| {
+                        r.tag_name.as_str()
+                    });
+                let warning = match target {
+                    Channel::Main => {
+                        "Для установки будет предложена совместимая стабильная сборка."
+                    }
+                    Channel::Dev => "В предрелизных сборках возможны ошибки.",
+                    Channel::Test => {
+                        "В экспериментальных сборках отдельные функции могут не работать."
+                    }
+                };
+                let warning = if target_release.is_some_and(Release::older) {
+                    "Целевая сборка старше установленной. Перед откатом экспортируйте профили."
                 } else {
-                    "Что нового"
-                })
-                .clicked()
+                    warning
+                };
+                let prompt = format!(
+                    "Сейчас · {} · v{version}
+Цель · {} · {target_tag}
+{warning}",
+                    self.cfg.channel.label(),
+                    target.label()
+                );
+                match Self::update_confirmation(u.ctx(), "Сменить канал обновлений?", &prompt)
                 {
-                    self.history = !self.history
+                    Some(true) => {
+                        self.cfg.channel = target;
+                        self.channel_prompt = None;
+                        self.downgrade_prompt = None;
+                    }
+                    Some(false) => self.channel_prompt = None,
+                    None => {}
                 }
-            });
+            }
             if self.install.is_some() {
                 u.add(
                     ProgressBar::new(self.download.load(Ordering::Relaxed) as f32 / 100.)
                         .show_percentage(),
                 );
-            } else if let Some(r) = self.releases.iter().find(|r| r.available(self.cfg.dev)) {
+            } else if let Some(release) = self
+                .releases
+                .iter()
+                .find(|r| r.available(self.cfg.channel))
+                .cloned()
+            {
                 if self.original.is_some() {
                     muted(
                         u,
-                        "Перед обновлением вернитесь на ПК, чтобы восстановить рабочий стол.",
-                    )
-                } else if action(u, &format!("Установить {} и перезапустить", r.tag_name))
-                {
-                    self.download.store(0, Ordering::Relaxed);
-                    self.install = Some(updates::install(
-                        r.clone(),
-                        self.cfg.dev,
-                        self.download.clone(),
-                    ));
+                        "Перед установкой вернитесь на ПК, чтобы восстановить рабочий стол.",
+                    );
+                } else if action(
+                    u,
+                    &format!("Установить {} и перезапустить", release.tag_name),
+                ) {
+                    if release.older() {
+                        self.downgrade_prompt = Some(release);
+                    } else {
+                        self.start_install(release, false);
+                    }
                 }
             }
-            let channel = if self.cfg.dev {
-                "Dev · предпрод"
-            } else {
-                "Stable · стабильный"
-            };
-            u.horizontal_wrapped(|u| {
-                u.label(channel);
-                if u.add_enabled(self.install.is_none(), Button::new("Сменить канал"))
-                    .clicked()
+            if let Some(release) = self.downgrade_prompt.clone() {
+                let prompt = format!(
+                    "Установить {} вместо v{version}? Перед установкой экспортируйте профили.",
+                    release.tag_name
+                );
+                if let Some(accept) =
+                    Self::update_confirmation(u.ctx(), "Подтвердите возврат", &prompt)
                 {
-                    self.channel_prompt = true;
+                    self.downgrade_prompt = None;
+                    if accept && self.original.is_none() && release.available(self.cfg.channel) {
+                        self.start_install(release, true);
+                    }
                 }
-            });
-            if self.channel_prompt {
-                ui_channel_confirmation(u, &mut self.cfg.dev, &mut self.channel_prompt);
             }
             toggle(
                 u,
                 &mut self.cfg.auto_update,
                 "Проверять при открытии",
-                "Запрашивать выпуски на GitHub. Установка только по кнопке.",
+                "Установка только по кнопке.",
             );
             if self.history {
-                u.separator();
-                u.label(include_str!("../CHANGELOG.md").trim());
-                for r in self
-                    .releases
-                    .iter()
-                    .filter(|r| self.cfg.dev || !r.prerelease)
-                {
-                    u.collapsing(
-                        format!(
-                            "{}    {}",
-                            r.tag_name,
-                            r.published_at
-                                .as_ref()
-                                .and_then(|v| v.get(..10))
-                                .unwrap_or_default()
-                        ),
-                        |u| {
-                            u.label(r.body.as_deref().unwrap_or("Нет описания"));
-                        },
-                    );
-                }
+                u.collapsing(
+                    "Изменения установленной версии",
+                    |u| {
+                        u.label(include_str!("../CHANGELOG.md").trim());
+                    },
+                );
             }
         });
+    }
+
+    fn update_confirmation(c: &Context, title: &str, description: &str) -> Option<bool> {
+        let mut answer = None;
+        egui::Modal::new(Id::new(title)).show(c, |u| {
+            heading(u, title);
+            u.label(description);
+            u.horizontal_wrapped(|u| {
+                if u.button("Продолжить").clicked() {
+                    answer = Some(true);
+                }
+                let cancel = u.button("Отмена");
+                let focus = u.id().with("initial_focus");
+                if !c.data(|d| d.get_temp::<bool>(focus).unwrap_or_default()) {
+                    cancel.request_focus();
+                    c.data_mut(|d| d.insert_temp(focus, true));
+                }
+                if cancel.clicked() || c.input(|i| i.key_pressed(Key::Escape)) {
+                    answer = Some(false);
+                }
+                if answer.is_some() {
+                    c.data_mut(|d| d.remove::<bool>(focus));
+                }
+            });
+        });
+        answer
+    }
+
+    fn settings(&mut self, u: &mut Ui) {
+        heading(u, "Настройки");
+        self.update_channels(u);
         u.collapsing("Расположение данных", |u| {
             let data = storage::data();
             u.label(format!("Профили и настройки · {}", data.display()));
@@ -1036,7 +1153,7 @@ impl App {
                                 cfg.geometry = self.cfg.geometry;
                                 cfg.last_version = VERSION.into();
                                 cfg.auto_update = self.cfg.auto_update;
-                                cfg.dev = self.cfg.dev;
+                                cfg.channel = self.cfg.channel;
                                 if let Err(e) = display::plan(&cfg.profiles[0].screens) {
                                     cfg.profiles[0].screens = self.cfg.profiles[0].screens.clone();
                                     self.say(format!("Схема ПК сохранена. {e}"), true)
@@ -1124,7 +1241,7 @@ impl App {
                         "Яндекс",
                         Some("https://forms.yandex.ru/u/6b32b7f0aeb3522a810cd0a9"),
                     ),
-                    ("Google", option_env!("NP_GOOGLE_FEEDBACK_URL")),
+                    ("Google", Some("https://docs.google.com/forms/d/e/1FAIpQLSebrEZ93sJ2yJTFjm2QaVVbKBRd6sy5uYT1tPiPD-6_IcTZtw/viewform?usp=publish-editor")),
                 ] {
                     u.horizontal_wrapped(|u| {
                         if u.add_enabled(url.is_some(), Button::new(name)).clicked() {

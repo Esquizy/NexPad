@@ -1,5 +1,5 @@
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::c_void,
@@ -8,12 +8,53 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicU32, Ordering},
-        mpsc::{channel, Receiver},
+        mpsc::Receiver,
         Arc,
     },
 };
 use windows_sys::Win32::Networking::WinHttp::*;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DATA_ROOT_MINIMUM: Version = Version::new(0, 2, 4);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Main,
+    Dev,
+    Test,
+}
+
+impl Channel {
+    pub const ALL: [Self; 3] = [Self::Main, Self::Dev, Self::Test];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Main => "Стабильная",
+            Self::Dev => "Предрелизная",
+            Self::Test => "Экспериментальная",
+        }
+    }
+
+    pub fn installed() -> Self {
+        match env!("NP_CHANNEL") {
+            "dev" => Self::Dev,
+            "test" => Self::Test,
+            _ => Self::Main,
+        }
+    }
+}
+
+pub fn installed_version() -> Version {
+    let mut version = Version::parse(VERSION).unwrap();
+    let prefix = match Channel::installed() {
+        Channel::Main => return version,
+        Channel::Dev => "dev",
+        Channel::Test => "test",
+    };
+    version.pre = semver::Prerelease::new(&format!("{prefix}.{}", env!("NP_BUILD"))).unwrap();
+    version
+}
 #[derive(Deserialize, Clone, Debug)]
 pub struct Release {
     pub tag_name: String,
@@ -38,27 +79,45 @@ impl Release {
         }
         Some(v)
     }
-    pub fn available(&self, dev: bool) -> bool {
-        let Some(v) = self.version() else {
-            return false;
-        };
-        if self.prerelease != dev
-            || (self.prerelease
-                && !v
-                    .pre
-                    .as_str()
-                    .strip_prefix("dev.")
-                    .is_some_and(|n| n.parse::<u64>().is_ok()))
-            || (!self.prerelease && v <= Version::new(0, 2, 2))
-        {
-            return false;
+    pub fn channel(&self) -> Option<Channel> {
+        let version = self.version()?;
+        if version.pre.is_empty() {
+            return Some(Channel::Main);
         }
-        let mut current = Version::parse(VERSION).unwrap();
-        if option_env!("NP_CHANNEL") == Some("dev") || (dev && env!("NP_BUILD") == "0") {
-            current.pre =
-                semver::Prerelease::new(concat!("dev.", env!("NP_BUILD"))).unwrap_or_default()
+        let (prefix, number) = version.pre.as_str().split_once('.')?;
+        number.parse::<u64>().ok()?;
+        match prefix {
+            "dev" => Some(Channel::Dev),
+            "test" => Some(Channel::Test),
+            _ => None,
         }
-        v > current || (!dev && option_env!("NP_CHANNEL") == Some("dev"))
+    }
+
+    pub fn compatible(&self) -> bool {
+        self.version().is_some_and(|v| {
+            (v.major, v.minor, v.patch)
+                >= (
+                    DATA_ROOT_MINIMUM.major,
+                    DATA_ROOT_MINIMUM.minor,
+                    DATA_ROOT_MINIMUM.patch,
+                )
+        })
+    }
+
+    pub fn older(&self) -> bool {
+        self.version().is_some_and(|v| v < installed_version())
+    }
+
+    pub fn available(&self, channel: Channel) -> bool {
+        self.channel() == Some(channel)
+            // CI artifacts on test are internal and have no installation source.
+            && channel != Channel::Test
+            && self.compatible()
+            && self.asset().is_ok()
+            && self.version().is_some_and(|v| {
+                let current = installed_version();
+                v > current || (channel != Channel::installed() && v < current)
+            })
     }
     fn asset(&self) -> Result<&Asset, String> {
         let url = format!(
@@ -155,7 +214,7 @@ fn download(host: &str, path: &str, limit: usize, progress: &AtomicU32) -> Resul
     }
 }
 pub fn check() -> Receiver<Result<Vec<Release>, String>> {
-    let (tx, rx) = channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let r = download(
             "api.github.com",
@@ -166,7 +225,7 @@ pub fn check() -> Receiver<Result<Vec<Release>, String>> {
         .and_then(|b| {
             let mut v = serde_json::from_slice::<Vec<Release>>(&b)
                 .map_err(|_| "Неизвестный ответ GitHub".to_string())?;
-            v.retain(|x| x.version().is_some());
+            v.retain(|x| x.channel().is_some_and(|c| c != Channel::Test));
             v.sort_by_key(|r| std::cmp::Reverse(r.version()));
             Ok(v)
         });
@@ -176,17 +235,23 @@ pub fn check() -> Receiver<Result<Vec<Release>, String>> {
 }
 pub fn install(
     release: Release,
-    dev: bool,
+    channel: Channel,
+    allow_downgrade: bool,
     progress: Arc<AtomicU32>,
 ) -> Receiver<Result<(), String>> {
-    let (tx, rx) = channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(replace(&release, dev, &progress));
+        let _ = tx.send(replace(&release, channel, allow_downgrade, &progress));
     });
     rx
 }
-fn replace(r: &Release, dev: bool, progress: &AtomicU32) -> Result<(), String> {
-    if !r.available(dev) {
+fn replace(
+    r: &Release,
+    channel: Channel,
+    allow_downgrade: bool,
+    progress: &AtomicU32,
+) -> Result<(), String> {
+    if !r.available(channel) || (r.older() && !allow_downgrade) {
         return Err("Проверьте канал и версию".into());
     }
     let asset = r.asset()?;
@@ -217,6 +282,12 @@ fn replace(r: &Release, dev: bool, progress: &AtomicU32) -> Result<(), String> {
         .and_then(|_| f.sync_all())
         .map_err(|e| e.to_string())?;
     drop(f);
+    if r.older() {
+        let profiles = crate::file("profiles.json");
+        let copy = profiles.with_extension(format!("{stamp}.before-downgrade.json"));
+        crate::storage::copy_new(&profiles, &copy)
+            .map_err(|e| format!("Не удалось сохранить копию профилей. {e}"))?;
+    }
     fs::rename(&exe, &backup).map_err(|e| e.to_string())?;
     if let Err(err) = fs::rename(&tmp, &exe) {
         let _ = fs::rename(&backup, &exe);
@@ -244,8 +315,20 @@ fn rejects_other_asset() {
             browser_download_url: "https://example.com/NexPad.exe".into(),
         }],
     };
-    assert!(!a.available(false));
-    assert!(a.available(true));
+    assert!(!a.available(Channel::Main));
+    assert_eq!(a.channel(), Some(Channel::Dev));
+    assert!(!a.available(Channel::Dev));
+    let mut older = a.clone();
+    older.tag_name = "v0.2.3".into();
+    older.prerelease = false;
+    assert!(!older.compatible());
+    assert!(!older.available(Channel::Main));
+    older.prerelease = true;
+    older.tag_name = "v0.2.4-test.4".into();
+    assert_eq!(older.channel(), Some(Channel::Test));
+    assert!(!older.available(Channel::Test));
+    older.tag_name = "v0.2.4-rc.4".into();
+    assert_eq!(older.channel(), None);
     assert!(a.asset().is_err());
 }
 #[test]

@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "nexpad"
-version = "0.2.2"
+version = "0.2.4"
 dependencies = [
  "eframe",
  "gilrs",
