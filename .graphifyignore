@@ -1,0 +1,17 @@
+.git/
+target/
+docs/
+.agents/
+.codex/
+graphify-out/
+scripts/update-graph.ps1
+*.exe
+*.lnk
+*.pdb
+*.log
+*.bak
+*.part
+.env
+profiles*.json
+NexPad.json
+NexPad-diagnostics.txt
