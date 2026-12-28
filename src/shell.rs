@@ -190,15 +190,20 @@ pub fn startup(enable: bool) -> std::io::Result<()> {
         Ok(())
     }
 }
-pub fn shortcut() -> windows::core::Result<()> {
+pub fn shortcut(directory: Option<&std::path::Path>) -> windows::core::Result<()> {
     use windows::{
         core::{Interface, HSTRING},
         Win32::{System::Com::*, UI::Shell::*},
     };
     unsafe {
-        let folder = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
-        let dir = std::path::PathBuf::from(folder.to_string().unwrap_or_default());
-        CoTaskMemFree(Some(folder.0.cast()));
+        let dir = if let Some(directory) = directory {
+            directory.to_owned()
+        } else {
+            let folder = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
+            let text = folder.to_string();
+            CoTaskMemFree(Some(folder.0.cast()));
+            std::path::PathBuf::from(text?)
+        };
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
         link.SetPath(&HSTRING::from(exe.as_os_str()))?;
@@ -311,6 +316,46 @@ pub fn open(s: &str) -> bool {
             > 32
     }
 }
+pub fn message(text: &str, question: bool) -> i32 {
+    let flags = if question {
+        MB_YESNOCANCEL | MB_ICONQUESTION
+    } else {
+        MB_OK | MB_ICONERROR
+    };
+    unsafe {
+        MessageBoxW(
+            main_hwnd(),
+            wide(text).as_ptr(),
+            wide("NexPad").as_ptr(),
+            flags,
+        )
+    }
+}
+
+pub fn choose_folder(title: &str) -> Option<std::path::PathBuf> {
+    use windows::{
+        core::HSTRING,
+        Win32::{Foundation::HWND, System::Com::*, UI::Shell::*},
+    };
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog
+            .SetOptions(dialog.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        dialog.SetTitle(&HSTRING::from(title)).ok()?;
+        dialog.Show(Some(HWND(main_hwnd()))).ok()?;
+        let path = dialog
+            .GetResult()
+            .ok()?
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()?;
+        let value = path.to_string();
+        CoTaskMemFree(Some(path.0.cast()));
+        value.ok().map(std::path::PathBuf::from)
+    }
+}
+
 pub fn beep() {
     unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(MB_OK);
@@ -469,7 +514,7 @@ pub fn place_menu() {
             return;
         }
         let (w, hgt) = size();
-        let left = ((w as i32 - (rect.right - rect.left)) / 2).max(0);
+        let left = ((w - (rect.right - rect.left) as f32) * 0.97).max(0.) as i32;
         let top = ((hgt as i32 - (rect.bottom - rect.top)) / 2).max(0);
         let ok = SetWindowPos(
             h,

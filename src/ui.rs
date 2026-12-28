@@ -1,11 +1,35 @@
 use super::*;
-pub const INK: Color32 = Color32::from_rgb(28, 27, 42);
-pub const LILAC: Color32 = Color32::from_rgb(196, 183, 255);
+pub const INK: Color32 = Color32::from_rgb(23, 26, 28);
+pub const MINT_ACCENT: Color32 = Color32::from_rgb(134, 228, 198);
 pub const MINT: Color32 = Color32::from_rgb(134, 228, 198);
-pub const SOFT: Color32 = Color32::from_rgb(48, 48, 66);
+pub const SOFT: Color32 = Color32::from_rgb(39, 45, 47);
 const TEXT: Color32 = Color32::from_rgb(242, 242, 250);
 const SUB: Color32 = Color32::from_rgb(176, 178, 201);
 const LINE: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
+fn ui_channel_confirmation(u: &mut Ui, dev: &mut bool, open: &mut bool) {
+    let (warning, action) = if *dev {
+        (
+            "Переход на Stable может предложить более раннюю совместимую версию.",
+            "Перейти на Stable",
+        )
+    } else {
+        (
+            "Предварительные версии Dev могут содержать ошибки.",
+            "Перейти на Dev",
+        )
+    };
+    u.colored_label(Color32::LIGHT_RED, warning);
+    u.horizontal_wrapped(|u| {
+        if u.button(action).clicked() {
+            *dev = !*dev;
+            *open = false;
+        }
+        if u.button("Отмена").clicked() {
+            *open = false;
+        }
+    });
+}
+
 pub fn style(c: &Context) {
     // Native glyphs for controller symbols and navigation arrows.
     if let Some(data) = std::env::var_os("WINDIR")
@@ -25,17 +49,17 @@ pub fn style(c: &Context) {
     v.override_text_color = Some(TEXT);
     v.window_corner_radius = 14.into();
     v.menu_corner_radius = 12.into();
-    v.window_fill = Color32::from_rgb(33, 34, 48);
+    v.window_fill = Color32::from_rgb(30, 35, 37);
     v.panel_fill = INK;
-    v.extreme_bg_color = Color32::from_rgb(23, 23, 35);
+    v.extreme_bg_color = Color32::from_rgb(19, 22, 23);
     v.faint_bg_color = SOFT;
-    v.selection.bg_fill = Color32::from_rgb(92, 77, 151);
-    v.selection.stroke = Stroke::new(1.5f32, LILAC);
-    v.hyperlink_color = LILAC;
+    v.selection.bg_fill = Color32::from_rgb(48, 80, 71);
+    v.selection.stroke = Stroke::new(1.5f32, MINT_ACCENT);
+    v.hyperlink_color = MINT_ACCENT;
     for (w, bg) in [
         (&mut v.widgets.inactive, SOFT),
-        (&mut v.widgets.active, Color32::from_rgb(86, 78, 129)),
-        (&mut v.widgets.hovered, Color32::from_rgb(67, 63, 94)),
+        (&mut v.widgets.active, Color32::from_rgb(58, 86, 79)),
+        (&mut v.widgets.hovered, Color32::from_rgb(48, 63, 61)),
         (&mut v.widgets.noninteractive, SOFT),
         (&mut v.widgets.open, SOFT),
     ] {
@@ -62,9 +86,9 @@ pub fn canvas(glass: bool) -> egui::Frame {
         .inner_margin(18)
         .corner_radius(20)
         .fill(Color32::from_rgba_unmultiplied(
-            21,
-            22,
-            33,
+            23,
+            26,
+            28,
             if glass { 241 } else { 255 },
         ))
         .stroke(Stroke::new(1.0f32, Color32::from_white_alpha(42)))
@@ -94,7 +118,7 @@ pub fn muted(u: &mut Ui, s: impl Into<String>) {
 pub fn action(u: &mut Ui, s: &str) -> bool {
     u.add(
         Button::new(RichText::new(s).color(INK).strong())
-            .fill(LILAC)
+            .fill(MINT_ACCENT)
             .corner_radius(11),
     )
     .clicked()
@@ -123,7 +147,7 @@ pub fn toggle(u: &mut Ui, b: &mut bool, name: &str, hint: &str) -> bool {
             r,
             11,
             if *b {
-                LILAC
+                MINT_ACCENT
             } else {
                 Color32::from_rgb(76, 77, 99)
             },
@@ -274,145 +298,67 @@ fn glyph(p: &Painter, x: Pos2, i: usize, color: Color32) {
         }
     }
 }
-fn short(p: &Painter, x: Pos2, w: f32, s: &str, n: f32, col: Color32) {
-    let mut job = egui::text::LayoutJob::simple_singleline(s.into(), FontId::proportional(n), col);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(w.max(1.));
-    let g = p.layout_job(job);
-    p.galley(x, g, col)
-}
 fn card(u: &mut Ui, i: usize, app: &App, active: bool) -> (bool, bool) {
     let v = &app.cfg.profiles[i];
-    let count = v.screens.len().max(2);
-    let (r, response) = u.allocate_exact_size(
-        vec2(u.available_width(), 177. + 21. * (count - 2) as f32),
-        Sense::click(),
-    );
-    let gear = Rect::from_center_size(r.right_top() + vec2(-26., 28.), vec2(32., 32.));
-    let edit = u
-        .interact(gear, u.id().with(("edit", i)), Sense::click())
-        .on_hover_text("Настроить профиль");
-    let p = u.painter_at(r);
-    let base = r.min;
-    let w = r.width();
-    let ok = !v.screens.is_empty()
+    let available = !v.screens.is_empty()
         && v.screens
             .iter()
             .all(|s| app.devices.iter().any(|d| d.id == s.id));
-    let color = if active { MINT } else { LILAC };
-    p.rect_filled(
-        r,
-        18,
-        if active {
-            Color32::from_rgb(41, 49, 60)
-        } else if response.hovered() {
-            Color32::from_rgb(53, 51, 75)
+    let frame = egui::Frame::new()
+        .inner_margin(12)
+        .corner_radius(14)
+        .fill(if active {
+            Color32::from_rgb(27, 47, 43)
         } else {
-            Color32::from_rgb(36, 37, 52)
-        },
-    );
-    p.rect_stroke(
-        r,
-        18,
-        Stroke::new(
-            1.0f32,
+            SOFT
+        })
+        .stroke(Stroke::new(
+            1.,
             if active {
                 MINT.gamma_multiply(0.65)
-            } else if response.hovered() {
-                LILAC
             } else {
                 LINE
             },
-        ),
-        StrokeKind::Inside,
-    );
-    let center = base + vec2(34., 32.);
-    p.rect_filled(
-        Rect::from_center_size(center, Vec2::splat(40.)),
-        13,
-        color.gamma_multiply(0.13),
-    );
-    glyph(&p, center, v.icon, color);
-    short(&p, base + vec2(65., 10.), w - 112., &v.name, 19., TEXT);
-    short(
-        &p,
-        base + vec2(65., 34.),
-        w - 112.,
-        if !ok {
-            "Нужна настройка экранов"
-        } else {
-            &v.desc
-        },
-        13.,
-        if !ok { Color32::LIGHT_RED } else { SUB },
-    );
-    if edit.hovered() {
-        p.rect_filled(gear, 10, SOFT);
-    }
-    let e = gear.center();
-    for (j, h) in [-3., 4., -1.].iter().enumerate() {
-        let y = j as f32 * 6. - 6.;
-        p.line_segment(
-            [e + vec2(-8., y), e + vec2(8., y)],
-            Stroke::new(1.5f32, SUB),
-        );
-        p.circle_filled(e + vec2(*h, y), 2.6, TEXT);
-    }
-    let row = |y: f32, k: &str, t: &str| {
-        short(&p, base + vec2(16., y), 89., k, 13., SUB);
-        short(&p, base + vec2(103., y), w - 115., t, 14., TEXT);
-    };
-    for (j, s) in v.screens.iter().enumerate() {
-        row(
-            60. + 21. * j as f32,
-            if j == 0 {
-                "Основной"
-            } else {
-                "Доп. экран"
-            },
-            &format!(
-                "{}  ·  {}",
-                config::screens_title(&app.cfg, &app.devices, &s.id),
-                s.info()
-            ),
-        )
-    }
-    let y = 60. + 21. * count as f32;
-    for (k, mic) in [("Звук", false), ("Микрофон", true)] {
-        let id = if active {
-            &app.current[mic as usize]
-        } else {
-            v.device(mic)
-        };
-        let label = if i == 0 && id.is_empty() {
-            "Вернуть исходный".into()
-        } else {
-            audio::title(&app.endpoints, id)
-        };
-        row(y + mic as u8 as f32 * 21., k, &label)
-    }
-    short(
-        &p,
-        base + vec2(16., r.height() - 26.),
-        w - 130.,
-        ["Steam без изменений", "Steam", "Steam Big Picture"][v.steam],
-        13.,
-        SUB,
-    );
-    p.text(
-        r.right_bottom() - vec2(16., 18.),
-        Align2::RIGHT_CENTER,
-        if active {
-            "●  Активен"
-        } else if ok {
-            "Включить  →"
-        } else {
-            "Настроить  →"
-        },
-        FontId::proportional(14.),
-        color,
-    );
-    let hit = response.on_hover_cursor(CursorIcon::PointingHand).clicked();
-    (hit && ok && !edit.clicked(), edit.clicked() || hit && !ok)
+        ));
+    frame
+        .show(u, |u| {
+            u.set_min_width(u.available_width());
+            let (icon, _) = u.allocate_exact_size(Vec2::splat(35.), Sense::hover());
+            u.painter()
+                .rect_filled(icon, 8, Color32::from_rgb(40, 62, 62));
+            glyph(u.painter(), icon.center(), v.icon, MINT);
+            u.add(Label::new(RichText::new(&v.name).size(17.).strong()).truncate());
+            let summary = v.screens.first().filter(|_| available).map_or_else(
+                || "Нужна настройка экранов".to_owned(),
+                |screen| {
+                    format!(
+                        "{} · {}",
+                        screen.info(),
+                        audio::title(&app.endpoints, &v.output)
+                    )
+                },
+            );
+            u.add(Label::new(RichText::new(summary).color(SUB)).truncate());
+            muted(
+                u,
+                ["Steam без изменений", "Steam", "Steam Big Picture"][v.steam],
+            );
+            u.horizontal_wrapped(|u| {
+                let activate = if active {
+                    u.colored_label(MINT, "Активен");
+                    false
+                } else {
+                    u.add_enabled(
+                        available,
+                        Button::new(RichText::new("Включить").color(INK)).fill(MINT),
+                    )
+                    .clicked()
+                };
+                (activate, u.button("Настроить").clicked())
+            })
+            .inner
+        })
+        .inner
 }
 
 impl App {
@@ -490,7 +436,11 @@ impl App {
                                     .size(if small { 13. } else { 15. })
                                     .color(if active { INK } else { SUB }),
                             )
-                            .fill(if active { LILAC } else { Color32::TRANSPARENT })
+                            .fill(if active {
+                                MINT_ACCENT
+                            } else {
+                                Color32::TRANSPARENT
+                            })
                             .corner_radius(14),
                         )
                         .clicked()
@@ -519,6 +469,7 @@ impl App {
                             1 => self.editor_ui(u),
                             2 => self.controls(u, c),
                             3 => self.settings(u),
+                            5 | 6 => self.feedback(u),
                             _ => self.about(u),
                         }
                     });
@@ -577,14 +528,84 @@ impl App {
                         ) * 18.
                     })
                     .collect(),
-                Stroke::new(4.0f32, LILAC),
+                Stroke::new(4.0f32, MINT_ACCENT),
             ));
         }
     }
     fn home(&mut self, u: &mut Ui, c: &Context) {
         let active = self.active_index();
+        if let Some(i) = active {
+            let profile = &self.cfg.profiles[i];
+            egui::Frame::new()
+                .inner_margin(18)
+                .corner_radius(14)
+                .fill(Color32::from_rgb(29, 47, 48))
+                .show(u, |u| {
+                    u.set_min_width(u.available_width());
+                    u.horizontal_wrapped(|u| {
+                        u.vertical(|u| {
+                            u.colored_label(MINT, "Активен");
+                            u.label(RichText::new(&profile.name).size(30.).strong());
+                            if let Some(screen) = self.live.first() {
+                                muted(
+                                    u,
+                                    format!(
+                                        "{} · {}",
+                                        config::screens_title(&self.cfg, &self.devices, &screen.id),
+                                        screen.info()
+                                    ),
+                                );
+                            }
+                            u.horizontal_wrapped(|u| {
+                                for (label, text) in [
+                                    ("Выход", audio::title(&self.endpoints, &self.current[0])),
+                                    ("Микрофон", audio::title(&self.endpoints, &self.current[1])),
+                                    (
+                                        "Steam",
+                                        ["Без изменений", "Steam", "Big Picture"][profile.steam]
+                                            .into(),
+                                    ),
+                                ] {
+                                    u.vertical(|u| {
+                                        muted(u, label);
+                                        u.label(text);
+                                    });
+                                }
+                            });
+                        });
+                        if u.available_width() >= 170. {
+                            u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                                let (r, _) = u.allocate_exact_size(vec2(150., 80.), Sense::hover());
+                                let screen = r.shrink2(vec2(9., 7.)).translate(vec2(0., -5.));
+                                u.painter()
+                                    .rect_filled(screen, 10, Color32::from_rgb(48, 73, 75));
+                                u.painter().rect_stroke(
+                                    screen,
+                                    10,
+                                    Stroke::new(2., MINT),
+                                    StrokeKind::Inside,
+                                );
+                                let foot = screen.center_bottom() + vec2(0., 10.);
+                                u.painter().line_segment(
+                                    [screen.center_bottom(), foot],
+                                    Stroke::new(2., MINT),
+                                );
+                                u.painter().line_segment(
+                                    [foot - vec2(18., 0.), foot + vec2(18., 0.)],
+                                    Stroke::new(2., MINT),
+                                );
+                            });
+                        }
+                    });
+                });
+        }
         u.horizontal_wrapped(|u| {
-            heading(u, "Режимы экрана");
+            heading(u, "Выбор режима");
+            if u.add(Button::new("Обратная связь").fill(Color32::from_rgb(151, 42, 52)))
+                .clicked()
+            {
+                self.tab = 5;
+            }
             u.with_layout(Layout::right_to_left(Align::Center), |u| {
                 if u.button("Быстрое меню").clicked() {
                     self.open_menu(c, menu::Origin::Launcher)
@@ -592,7 +613,13 @@ impl App {
             });
         });
         u.add_space(3.);
-        let cols = if u.available_width() >= 773. { 2 } else { 1 };
+        let cols = if u.available_width() >= 990. {
+            4
+        } else if u.available_width() >= 490. {
+            2
+        } else {
+            1
+        };
         let ids: Vec<_> = self
             .cfg
             .profiles
@@ -706,7 +733,7 @@ impl App {
                         self.chord()
                     })
                     .size(19.)
-                    .color(LILAC),
+                    .color(MINT_ACCENT),
                 );
                 if u.button(if recording {
                     "Отмена"
@@ -821,7 +848,7 @@ impl App {
                         u,
                         "Перед обновлением вернитесь на ПК, чтобы восстановить рабочий стол.",
                     )
-                } else if action(u, &format!("Обновить до {} и перезапустить", r.tag_name))
+                } else if action(u, &format!("Установить {} и перезапустить", r.tag_name))
                 {
                     self.download.store(0, Ordering::Relaxed);
                     self.install = Some(updates::install(
@@ -831,12 +858,22 @@ impl App {
                     ));
                 }
             }
-            toggle(
-                u,
-                &mut self.cfg.dev,
-                "Тестовые версии",
-                "Включить предварительные выпуски из ветки dev.",
-            );
+            let channel = if self.cfg.dev {
+                "Dev · предпрод"
+            } else {
+                "Stable · стабильный"
+            };
+            u.horizontal_wrapped(|u| {
+                u.label(channel);
+                if u.add_enabled(self.install.is_none(), Button::new("Сменить канал"))
+                    .clicked()
+                {
+                    self.channel_prompt = true;
+                }
+            });
+            if self.channel_prompt {
+                ui_channel_confirmation(u, &mut self.cfg.dev, &mut self.channel_prompt);
+            }
             toggle(
                 u,
                 &mut self.cfg.auto_update,
@@ -866,6 +903,44 @@ impl App {
                     );
                 }
             }
+        });
+        u.collapsing("Расположение данных", |u| {
+            let data = storage::data();
+            u.label(format!("Профили и настройки · {}", data.display()));
+            let app = data.parent().unwrap_or(data);
+            if u.button("Открыть папку NexPad").clicked() && !shell::open(&app.to_string_lossy())
+            {
+                self.say("Не удалось открыть папку NexPad", true);
+            }
+            let logs = journal::folder();
+            u.label(format!("Журналы · {}", logs.display()));
+            if !logs.is_dir() {
+                u.colored_label(Color32::LIGHT_RED, "Папка журналов недоступна");
+            }
+            u.horizontal_wrapped(|u| {
+                if u.button("Открыть журналы").clicked() && !shell::open(&logs.to_string_lossy())
+                {
+                    self.say("Не удалось открыть папку журналов", true);
+                }
+                if u.button("Перенести журналы…").clicked() {
+                    if let Some(path) = shell::choose_folder("Куда перенести журналы NexPad?")
+                    {
+                        self.result(
+                            journal::change_folder(&path).map_err(|e| e.to_string()),
+                            "Журналы перенесены. Исходные файлы сохранены",
+                        );
+                    }
+                }
+                if u.button("Создать ярлык в папке…").clicked() {
+                    if let Some(path) = shell::choose_folder("Где создать ярлык NexPad?")
+                    {
+                        self.result(
+                            shell::shortcut(Some(&path)).map_err(|e| e.to_string()),
+                            "Ярлык создан",
+                        );
+                    }
+                }
+            });
         });
         box_ui(u, "Окно и запуск", |u| {
             if toggle(
@@ -904,7 +979,7 @@ impl App {
                     .clicked()
                 {
                     self.result(
-                        shell::shortcut().map_err(|e| e.to_string()),
+                        shell::shortcut(None).map_err(|e| e.to_string()),
                         "Ярлык на рабочем столе",
                     )
                 }
@@ -1020,6 +1095,92 @@ impl App {
         ));
         s.replace("true", "да").replace("false", "нет")
     }
+    fn feedback(&mut self, u: &mut Ui) {
+        heading(u, "Обратная связь");
+        u.horizontal_wrapped(|u| {
+            if u.selectable_label(self.tab == 5, "Формы").clicked() {
+                self.tab = 5;
+            }
+            if u.selectable_label(self.tab == 6, "Логи").clicked() {
+                self.tab = 6;
+                self.shared_log = journal::shareable_latest().map_err(|e| e.to_string());
+            }
+        });
+        if self.tab == 5 {
+            box_ui(u, "Формы", |u| {
+                choose(
+                    u,
+                    "feedback_category",
+                    &mut self.feedback_category,
+                    &["Ошибка", "Предложение", "Другое"],
+                );
+                let category = ["Ошибка", "Предложение", "Другое"][self.feedback_category];
+                if u.button("Скопировать категорию").clicked() {
+                    u.ctx().copy_text(category.into());
+                }
+                muted(u, "Укажите категорию в отзыве. Для Google можно вставить текст из вкладки «Логи».");
+                for (name, url) in [
+                    (
+                        "Яндекс",
+                        Some("https://forms.yandex.ru/u/6b32b7f0aeb3522a810cd0a9"),
+                    ),
+                    ("Google", option_env!("NP_GOOGLE_FEEDBACK_URL")),
+                ] {
+                    u.horizontal_wrapped(|u| {
+                        if u.add_enabled(url.is_some(), Button::new(name)).clicked() {
+                            if let Some(url) = url {
+                                if !shell::open(url) {
+                                    self.say("Не удалось открыть форму", true);
+                                }
+                            }
+                        }
+                        if url.is_none() {
+                            muted(u, "Форма пока недоступна");
+                        }
+                    });
+                }
+            });
+            return;
+        }
+
+        box_ui(u, "Журнал для отправки", |u| {
+            muted(
+                u,
+                "В копию попадают только известные события. Отправка выполняется вручную.",
+            );
+            if u.button("Обновить").clicked() {
+                self.shared_log = journal::shareable_latest().map_err(|e| e.to_string());
+            }
+            match &self.shared_log {
+                Ok(text) if text.is_empty() => {
+                    muted(u, "Журнал пуст");
+                }
+                Ok(text) => {
+                    let text = text.clone();
+                    let mut preview = text.as_str();
+                    u.horizontal_wrapped(|u| {
+                        if u.button("Копировать").clicked() {
+                            u.ctx().copy_text(text.clone());
+                        }
+                        if u.button("Экспортировать").clicked() {
+                            if let Some(path) = shell::dialog(true, true) {
+                                let result = fs::write(path, &text).map_err(|e| e.to_string());
+                                self.result(result, "Журнал сохранён");
+                            }
+                        }
+                    });
+                    u.add(TextEdit::multiline(&mut preview).desired_width(f32::INFINITY));
+                }
+                Err(error) => {
+                    u.colored_label(
+                        Color32::LIGHT_RED,
+                        format!("Не удалось прочитать журнал. {error}"),
+                    );
+                }
+            }
+        });
+    }
+
     fn about(&mut self, u: &mut Ui) {
         heading(u, "О приложении");
         box_ui(u, &format!("NexPad   ·   {VERSION}"), |u| {
@@ -1030,7 +1191,7 @@ impl App {
                     self.tab = 3
                 }
                 if u.button("Открыть журнал").clicked() {
-                    shell::open(&file("logs").to_string_lossy());
+                    shell::open(&journal::folder().to_string_lossy());
                 }
                 if u.button("Сохранить отчёт").clicked() {
                     if let Some(p) = shell::dialog(true, true) {
@@ -1055,9 +1216,10 @@ impl App {
             }
         });
         box_ui(u, "Устройства", |u| {
-            for d in &self.devices {
+            for (number, d) in self.devices.iter().enumerate() {
                 u.label(format!(
-                    "{}  ·  {}",
+                    "{}  ·  {}  ·  {}",
+                    number + 1,
                     d.label,
                     d.live
                         .as_ref()

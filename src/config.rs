@@ -104,10 +104,7 @@ impl Default for Config {
             restore_steam: true,
             recover: false,
             auto_update: false,
-            dev: option_env!("NP_CHANNEL") == Some("dev")
-                || std::env::current_exe()
-                    .ok()
-                    .is_some_and(|p| p.to_string_lossy().to_lowercase().ends_with("-dev.exe")),
+            dev: false,
             geometry: None,
             last_version: String::new(),
         }
@@ -151,19 +148,8 @@ impl Config {
         let mut tv: Vec<_> = tv.into_iter().map(screen).collect();
         align(&mut tv);
         if let Some(s) = tv.first_mut() {
-            let original = s.hz;
-            if s.hz > 120500
-                || crate::file("settings").exists()
-                    && display::plan(&[Screen {
-                        hz: 120000,
-                        ..s.clone()
-                    }])
-                    .is_ok()
-            {
-                s.hz = 120000;
-            }
             if display::plan(&[s.clone()]).is_err() {
-                s.hz = if original > 120500 { 60000 } else { 0 }
+                s.hz = 0;
             }
         }
         let mut mixed = tv.clone();

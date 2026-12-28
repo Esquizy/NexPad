@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::{action, box_ui, choose, heading, muted, toggle, INK, LILAC, MINT, SOFT};
+use crate::ui::{action, box_ui, choose, heading, muted, toggle, INK, MINT, MINT_ACCENT, SOFT};
 pub struct Wizard {
     home: Vec<Screen>,
     tv: String,
@@ -125,7 +125,7 @@ fn map(u: &mut Ui, list: &mut [Screen]) {
                 drag = Some((i, Vec2::ZERO, true))
             }
         }
-        p.rect_filled(r, 9, if i == 0 { LILAC } else { SOFT });
+        p.rect_filled(r, 9, if i == 0 { MINT_ACCENT } else { SOFT });
         p.text(
             r.center(),
             Align2::CENTER_CENTER,
@@ -167,7 +167,7 @@ fn timing(u: &mut Ui, index: usize, s: &mut Screen, d: Option<&Device>, name: St
     u.label(
         RichText::new(format!("{}    {name}", index + 1))
             .strong()
-            .color(LILAC),
+            .color(MINT_ACCENT),
     );
     u.horizontal_wrapped(|u| {
         u.add(
@@ -257,13 +257,21 @@ impl App {
                         .iter()
                         .find(|d| d.id == self.wizard.tv)
                         .map(|d| d.label.as_str())
-                        .unwrap_or("Выберите телевизор"),
+                        .unwrap_or(if self.wizard.tv.is_empty() {
+                            "Выберите телевизор"
+                        } else {
+                            "Назначенный ТВ недоступен"
+                        }),
                 )
                 .show_ui(u, |u| {
                     u.selectable_value(&mut self.wizard.tv, String::new(), "Позже");
-                    for d in &self.devices {
-                        if u.selectable_value(&mut self.wizard.tv, d.id.clone(), &d.label)
-                            .changed()
+                    for (number, d) in self.devices.iter().enumerate() {
+                        if u.selectable_value(
+                            &mut self.wizard.tv,
+                            d.id.clone(),
+                            format!("{} · {}", number + 1, d.label),
+                        )
+                        .changed()
                         {
                             self.wizard.speakers = "@screen".into()
                         }
@@ -312,7 +320,12 @@ impl App {
             ) {
                 let w = &self.wizard;
                 let tv = self.devices.iter().find(|d| d.id == w.tv);
-                if w.home.iter().any(|s| s.id == w.tv) {
+                if tv.is_none() && !w.tv.is_empty() {
+                    self.say(
+                        "Назначенный ТВ недоступен. Подключите его или явно выберите другой экран.",
+                        true,
+                    )
+                } else if w.home.iter().any(|s| s.id == w.tv) {
                     self.say("Уберите ТВ из мониторов ПК", true)
                 } else if let Err(e) = display::plan(&w.home) {
                     self.say(e, true)

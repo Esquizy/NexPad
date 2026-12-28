@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::{canvas, heading, muted, INK, LILAC, MINT, SOFT};
+use crate::ui::{canvas, heading, muted, MINT, MINT_ACCENT, SOFT};
 #[derive(Clone, Copy)]
 enum Row {
     Profile(usize),
@@ -136,7 +136,7 @@ impl App {
                 .min(h * 0.92 / (zoom * native)),
         );
         let pos = pos2(
-            (w / (native * z) - size.x * zoom / z) * 0.5,
+            (w / (native * z) - size.x * zoom / z) * 0.97,
             (h / (native * z) - size.y * zoom / z) * 0.5,
         );
         for cmd in [
@@ -449,15 +449,40 @@ impl App {
                     .show(u, |u| {
                         u.spacing_mut().item_spacing.y = 4.;
                         for (i, (row, label)) in rows.iter().enumerate() {
+                            if m.picker.is_none()
+                                && (i == 0
+                                    || (i > 0
+                                        && matches!(rows[i - 1].0, Row::Profile(_))
+                                        && !matches!(row, Row::Profile(_))))
+                            {
+                                muted(
+                                    u,
+                                    if matches!(row, Row::Profile(_)) {
+                                        "Режимы"
+                                    } else {
+                                        "Звук"
+                                    },
+                                );
+                            }
                             let active = i == m.selected;
+                            let applied = matches!(row, Row::Profile(_)) && label.starts_with('●');
                             let r = u.add_sized(
                                 [u.available_width(), 37.],
-                                Button::new(RichText::new(label).size(16.).color(if active {
-                                    INK
+                                Button::new(RichText::new(label).size(16.).color(if applied {
+                                    MINT
                                 } else {
                                     Color32::WHITE
                                 }))
-                                .fill(if active { LILAC } else { SOFT })
+                                .fill(if applied {
+                                    Color32::from_rgb(36, 76, 64)
+                                } else {
+                                    SOFT
+                                })
+                                .stroke(if active {
+                                    Stroke::new(2., MINT_ACCENT)
+                                } else {
+                                    Stroke::NONE
+                                })
                                 .corner_radius(12)
                                 .truncate(),
                             );

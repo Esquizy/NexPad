@@ -42,7 +42,15 @@ impl Release {
         let Some(v) = self.version() else {
             return false;
         };
-        if self.prerelease && !dev {
+        if self.prerelease != dev
+            || (self.prerelease
+                && !v
+                    .pre
+                    .as_str()
+                    .strip_prefix("dev.")
+                    .is_some_and(|n| n.parse::<u64>().is_ok()))
+            || (!self.prerelease && v <= Version::new(0, 2, 2))
+        {
             return false;
         }
         let mut current = Version::parse(VERSION).unwrap();
@@ -50,7 +58,7 @@ impl Release {
             current.pre =
                 semver::Prerelease::new(concat!("dev.", env!("NP_BUILD"))).unwrap_or_default()
         }
-        v > current
+        v > current || (!dev && option_env!("NP_CHANNEL") == Some("dev"))
     }
     fn asset(&self) -> Result<&Asset, String> {
         let url = format!(

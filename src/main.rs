@@ -9,6 +9,7 @@ mod pad;
 mod pad_native;
 mod session;
 mod shell;
+mod storage;
 mod updates;
 use journal::log;
 use std::{
@@ -19,9 +20,7 @@ use std::{
 };
 pub static OVERLAY: AtomicBool = AtomicBool::new(false);
 fn file(name: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
-        .join("NexPad")
-        .join(name)
+    storage::data().join(name)
 }
 #[test]
 #[ignore = "Read-only inventory and driver validation"]
@@ -113,6 +112,9 @@ struct App {
     download: Arc<AtomicU32>,
     releases: Vec<Release>,
     history: bool,
+    channel_prompt: bool,
+    feedback_category: usize,
+    shared_log: Result<String, String>,
 }
 fn inventory_now() -> (Vec<Device>, Vec<Endpoint>, Vec<Screen>) {
     (
@@ -499,10 +501,18 @@ fn main() -> eframe::Result<()> {
     if shell::existing() {
         return Ok(());
     }
-    journal::init();
     unsafe {
         windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 2);
     }
+    match storage::initialize() {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(error) => {
+            shell::message(&format!("Хранилище NexPad недоступно. {error}"), false);
+            return Ok(());
+        }
+    }
+    journal::init();
     let (devices, endpoints, live) = inventory_now();
     let store = file("profiles.json");
     let mut cfg = Config::read(&store).unwrap_or_else(|_| {
@@ -639,6 +649,9 @@ fn main() -> eframe::Result<()> {
                 download: Default::default(),
                 releases: vec![],
                 history,
+                channel_prompt: false,
+                feedback_category: 0,
+                shared_log: Ok(String::new()),
             };
             if h == 0 {
                 app.say("Системный трей недоступен", true)
