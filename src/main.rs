@@ -111,19 +111,24 @@ struct App {
     last_scan: Instant,
     last_levels: Instant,
     startup: bool,
-    checks: Option<Answer<Vec<Release>>>,
+    release_checks: [ReleaseCheck; 2],
     install: Option<Answer<()>>,
     download: Arc<AtomicU32>,
     releases: Vec<Release>,
     history: bool,
     channel_prompt: Option<updates::Channel>,
-    releases_checked: Option<Instant>,
-    releases_error: Option<String>,
     notes_channel: Option<updates::Channel>,
     downgrade_prompt: Option<Release>,
     feedback_category: usize,
     shared_log: Result<String, String>,
 }
+#[derive(Default)]
+struct ReleaseCheck {
+    pending: Option<Answer<Vec<Release>>>,
+    checked: Option<Instant>,
+    error: Option<String>,
+}
+
 fn inventory_now() -> (Vec<Device>, Vec<Endpoint>, Vec<Screen>) {
     (
         display::devices().unwrap_or_default(),
@@ -342,12 +347,23 @@ impl App {
         self.hidden = true;
         c.send_viewport_cmd(V::Visible(false))
     }
+    fn check_releases(&mut self, source: updates::Source) {
+        if self
+            .downgrade_prompt
+            .as_ref()
+            .is_some_and(|release| release.source == source)
+        {
+            self.downgrade_prompt = None;
+        }
+        self.release_checks[source.index()].pending = Some(updates::check(source));
+    }
+
     fn poll(&mut self, c: &Context) {
         if !self.init {
             self.init = true;
             shell::glass(self.cfg.glass);
             if self.cfg.auto_update {
-                self.checks = Some(updates::check())
+                self.check_releases(updates::Source::for_channel(self.cfg.channel));
             }
         }
         if let Some(origin) = self.opening.take() {
@@ -413,32 +429,47 @@ impl App {
         while let Ok(s) = self.router.rx.try_recv() {
             self.say(s, true)
         }
-        if let Some(res) = self.checks.as_ref().and_then(|r| match r.try_recv() {
-            Ok(result) => Some(result),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err("Проверка обновлений прервана".into()))
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-        }) {
-            self.checks = None;
-            match res {
-                Ok(r) => {
-                    self.releases = r;
-                    self.releases_checked = Some(Instant::now());
-                    self.releases_error = None;
-                    let msg = self
-                        .releases
-                        .iter()
-                        .find(|v| v.available(self.cfg.channel))
-                        .map(|v| format!("Доступна версия {}", v.tag_name))
-                        .unwrap_or("Для выбранного канала нет доступной установки".into());
-                    self.say(msg, false);
-                    log("INFO releases checked")
+        for source in updates::Source::ALL {
+            let check = &mut self.release_checks[source.index()];
+            let Some(result) =
+                check
+                    .pending
+                    .as_ref()
+                    .and_then(|receiver| match receiver.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            Some(Err("Проверка обновлений прервана".into()))
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    })
+            else {
+                continue;
+            };
+            check.pending = None;
+            let selected = source == updates::Source::for_channel(self.cfg.channel);
+            match result {
+                Ok(releases) => {
+                    self.releases.retain(|release| release.source != source);
+                    self.releases.extend(releases);
+                    check.checked = Some(Instant::now());
+                    check.error = None;
+                    if selected {
+                        let msg = updates::install_candidate(&self.releases, self.cfg.channel)
+                            .map(|release| format!("Доступна версия {}", release.tag_name))
+                            .unwrap_or_else(|| "Для этого канала нет доступной установки".into());
+                        self.say(msg, false);
+                    }
+                    log("INFO releases checked");
                 }
-                Err(e) => {
-                    self.releases_error = Some(e.clone());
+                Err(error) => {
+                    check.error = Some(error.clone());
+                    if source == updates::Source::Experimental {
+                        self.releases.retain(|release| release.source != source);
+                    }
                     log("WARN update check failed");
-                    self.say(e, true)
+                    if selected {
+                        self.say(error, true);
+                    }
                 }
             }
         }
@@ -747,14 +778,12 @@ fn main() -> eframe::Result<()> {
                 last_scan: Instant::now(),
                 last_levels: Instant::now(),
                 startup: shell::registered(),
-                checks: None,
+                release_checks: Default::default(),
                 install: None,
                 download: Default::default(),
                 releases: vec![],
                 history,
                 channel_prompt: None,
-                releases_checked: None,
-                releases_error: None,
                 notes_channel: None,
                 downgrade_prompt: None,
                 feedback_category: 0,

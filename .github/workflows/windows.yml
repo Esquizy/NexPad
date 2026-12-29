@@ -15,17 +15,24 @@ jobs:
         if: github.ref != 'refs/heads/test'
       - run: cargo build --release --locked
         if: github.ref != 'refs/heads/test'
-      - name: Check and build Experimental v0
+      - name: Check and build Experimental
+        id: experimental
         if: github.ref == 'refs/heads/test'
         shell: pwsh
         run: |
-          $env:GITHUB_RUN_NUMBER = '0'
+          if ($env:GITHUB_REF_NAME -cne 'test' -or $env:GITHUB_RUN_NUMBER -notmatch '\A[1-9][0-9]*\z') {
+            throw 'Experimental builds require the test ref and a positive GitHub run number'
+          }
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($LASTEXITCODE -ne 0 -or -not $version) { throw 'Could not read package version' }
+          $env:NEXPAD_EXPECTED_TEST_VERSION = "$version-test.$env:GITHUB_RUN_NUMBER"
           cargo fmt --check
           if ($LASTEXITCODE -ne 0) { throw 'Formatting check failed' }
           cargo test --locked
           if ($LASTEXITCODE -ne 0) { throw 'Experimental tests failed' }
           cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { throw 'Experimental build failed' }
+          "version=$env:NEXPAD_EXPECTED_TEST_VERSION" >> $env:GITHUB_OUTPUT
       - run: Copy-Item target/release/nexpad.exe NexPad.exe
       - uses: actions/upload-artifact@v4
         with:
@@ -35,6 +42,8 @@ jobs:
         id: package
         if: github.event_name == 'push'
         shell: pwsh
+        env:
+          EXPERIMENTAL_VERSION: ${{ steps.experimental.outputs.version }}
         run: |
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
@@ -53,7 +62,8 @@ jobs:
           $artifact = "NexPad-Release-$env:GITHUB_SHA"
           if ($env:GITHUB_REF -eq 'refs/heads/test') {
             $channel = 'test'
-            $packageVersion = "$version-test.0"
+            $packageVersion = $env:EXPERIMENTAL_VERSION
+            if ($packageVersion -cne "$version-test.$env:GITHUB_RUN_NUMBER") { throw 'Experimental build and package versions differ' }
             $artifact = "NexPad-Experimental-$env:GITHUB_SHA"
           } elseif ($env:GITHUB_REF -eq 'refs/heads/dev') {
             $channel = 'preview'
@@ -120,6 +130,11 @@ jobs:
           if ($uninstaller.Count -ne 1) { throw 'Unexpected uninstaller count' }
           $result = Start-Process -FilePath $uninstaller[0].FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru -WindowStyle Hidden
           if ($result.ExitCode -ne 0 -or (Test-Path -LiteralPath $payload) -or (Test-Path -LiteralPath $maintenance) -or -not (Test-Path -LiteralPath $sentinel)) { throw 'Standard uninstall failed or removed fixture data' }
+          if ($env:PACKAGE_CHANNEL -eq 'test') {
+            $updater = $manifest.assets | Where-Object name -CEQ 'NexPad.exe'
+            "Experimental tag for Esquizy/NexPad-Test: v$($manifest.version)" >> $env:GITHUB_STEP_SUMMARY
+            "NexPad.exe SHA-256: $($updater.sha256)" >> $env:GITHUB_STEP_SUMMARY
+          }
       - name: Upload verified channel packages
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
@@ -183,5 +198,11 @@ jobs:
             if ($pointed -ne $env:GITHUB_SHA) { throw "Existing tag $v points to another commit" }
           }
           $files = @('NexPad.exe', 'NexPad_Portable_Launcher.exe', 'NexPad_Setup.exe') | ForEach-Object { Join-Path $package $_ }
-          gh release create $v @files --title "NexPad $v" --target $env:GITHUB_SHA --notes-file CHANGELOG.md @options
+          $baseVersion = [regex]::Escape($version.Split('-')[0])
+          $notes = @((Get-Content -LiteralPath CHANGELOG.md -Raw -Encoding utf8) -split '(?m)(?=^[0-9]+\.[0-9]+\.[0-9]+[ \t]+·)' |
+            Where-Object { $_ -match "\A$baseVersion[ \t]+·" })
+          if ($notes.Count -ne 1) { throw 'Expected exactly one changelog section for the release version' }
+          $notesFile = Join-Path $env:RUNNER_TEMP 'nexpad-release-notes.md'
+          Set-Content -LiteralPath $notesFile -Encoding utf8 -Value $notes[0].Trim()
+          gh release create $v @files --title "NexPad $v" --target $env:GITHUB_SHA --notes-file $notesFile @options
           if ($LASTEXITCODE -ne 0) { throw "Release publication failed: $v" }
