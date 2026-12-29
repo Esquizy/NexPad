@@ -3,7 +3,7 @@
 Вход — один проверенный Windows x64 EXE из сборки согласованного коммита. PowerShell 7 собирает ZIP, отдельный EXE для обновлятора и манифест. Для Setup нужен явно переданный или доступный в PATH Unicode-компилятор Inno Setup 6. Для CI закрепить одобренную версию компилятора при интеграции.
 
 ```powershell
-.\packaging\package.ps1 -Exe .\NexPad.exe -OutputDirectory .\target\packages-test -Version 0.2.3 -Commit $BuildSha -Channel test -Iscc 'C:\Tools\Inno Setup 6\ISCC.exe'
+.\packaging\package.ps1 -Exe .\NexPad.exe -OutputDirectory .\target\packages-test -Version 0.2.4-test.0 -Commit $BuildSha -Channel test -Iscc 'C:\Tools\Inno Setup 6\ISCC.exe'
 ```
 
 Версия в примере условная. В $BuildSha передайте полный SHA исходного коммита сборки. Вызывающая сторона сверяет версию, SHA и ветку с метаданными сборки. Флаг `-PortableOnly` предназначен для локальной проверки без Inno Setup. Выходной каталог должен быть новым. При ошибке упаковки считать весь каталог непригодным к выдаче.

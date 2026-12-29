@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)] [string] $Exe,
     [Parameter(Mandatory)] [string] $OutputDirectory,
-    [Parameter(Mandatory)] [ValidatePattern('^\d+\.\d+\.\d+(-test\.\d+)?$')] [string] $Version,
+    [Parameter(Mandatory)] [ValidatePattern('^\d+\.\d+\.\d+(?:-(?:dev|test)\.\d+)?$')] [string] $Version,
     [Parameter(Mandatory)] [ValidatePattern('^[0-9a-f]{40}$')] [string] $Commit,
     [Parameter(Mandatory)] [ValidateSet('test', 'preview', 'stable')] [string] $Channel,
     [string] $Iscc,
@@ -66,6 +66,12 @@ $channels = @{
     stable = @{ Branch = 'main'; Identity = 'NexPad'; Label = 'Стабильная' }
 }
 $identity = $channels[$Channel]
+$versionPattern = switch ($Channel) {
+    test { '^\d+\.\d+\.\d+-test\.0$' }
+    preview { '^\d+\.\d+\.\d+-dev\.\d+$' }
+    stable { '^\d+\.\d+\.\d+$' }
+}
+if ($Version -notmatch $versionPattern) { throw "Version $Version does not match package channel $Channel." }
 if ($TesterPreset -and (-not $PortableOnly -or -not $WhatToTest.Trim() -or -not $KnownIssues.Trim())) {
     throw 'Для пакета тестировщика укажите -PortableOnly, -WhatToTest и -KnownIssues.'
 }

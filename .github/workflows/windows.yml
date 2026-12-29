@@ -31,8 +31,9 @@ jobs:
         with:
           name: NexPad-Windows
           path: NexPad.exe
-      - name: Package Experimental EXEs
-        if: github.event_name == 'push' && github.ref == 'refs/heads/test'
+      - name: Package release-channel EXEs
+        id: package
+        if: github.event_name == 'push'
         shell: pwsh
         run: |
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
@@ -47,19 +48,41 @@ jobs:
           Write-Output "Using ISCC $((Get-Item -LiteralPath $iscc).VersionInfo.FileVersion)"
           $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           if ($LASTEXITCODE -ne 0) { throw 'Could not read package version' }
-          try {
-            .\packaging\package.ps1 -Exe .\NexPad.exe -OutputDirectory .\target\packages-test -Version "$version-test.0" -Commit $env:GITHUB_SHA -Channel test -Iscc $iscc
-          } catch {
-            Write-Output "::error::Experimental packaging failed: $($_.Exception.Message)"
-            throw
+          $channel = 'stable'
+          $packageVersion = $version
+          $artifact = "NexPad-Release-$env:GITHUB_SHA"
+          if ($env:GITHUB_REF -eq 'refs/heads/test') {
+            $channel = 'test'
+            $packageVersion = "$version-test.0"
+            $artifact = "NexPad-Experimental-$env:GITHUB_SHA"
+          } elseif ($env:GITHUB_REF -eq 'refs/heads/dev') {
+            $channel = 'preview'
+            $packageVersion = "$version-dev.$env:GITHUB_RUN_NUMBER"
+          } elseif ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw 'Tag and Cargo version mismatch'
+          } elseif ($env:GITHUB_REF_TYPE -ne 'tag' -and $env:GITHUB_REF -ne 'refs/heads/main') {
+            throw 'Unexpected release ref'
           }
+          .\packaging\package.ps1 -Exe .\NexPad.exe -OutputDirectory .\target\packages -Version $packageVersion -Commit $env:GITHUB_SHA -Channel $channel -Iscc $iscc
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+          "version=$packageVersion" >> $env:GITHUB_OUTPUT
+          "artifact=$artifact" >> $env:GITHUB_OUTPUT
       - name: Verify Setup in a temporary fixture
-        if: github.event_name == 'push' && github.ref == 'refs/heads/test'
+        if: github.event_name == 'push'
         shell: pwsh
+        env:
+          PACKAGE_CHANNEL: ${{ steps.package.outputs.channel }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
         run: |
-          $package = Resolve-Path -LiteralPath 'target/packages-test'
-          $manifest = Get-Content -LiteralPath (Join-Path $package 'manifest-test.json') -Raw | ConvertFrom-Json
-          if ($manifest.channel -ne 'test' -or $manifest.commit -ne $env:GITHUB_SHA) { throw 'Manifest provenance mismatch' }
+          $package = Resolve-Path -LiteralPath 'target/packages'
+          $manifest = Get-Content -LiteralPath (Join-Path $package "manifest-$env:PACKAGE_CHANNEL.json") -Raw | ConvertFrom-Json
+          $identity = switch ($env:PACKAGE_CHANNEL) {
+            'test' { @{ Branch = 'test'; Id = 'NexPad.Experimental' } }
+            'preview' { @{ Branch = 'dev'; Id = 'NexPad.Preview' } }
+            'stable' { @{ Branch = 'main'; Id = 'NexPad' } }
+            default { throw 'Unexpected channel' }
+          }
+          if ($manifest.channel -ne $env:PACKAGE_CHANNEL -or $manifest.version -ne $env:PACKAGE_VERSION -or $manifest.commit -ne $env:GITHUB_SHA -or $manifest.branch -ne $identity.Branch -or $manifest.identity -ne $identity.Id) { throw 'Manifest provenance mismatch' }
           $expected = @('NexPad.exe', 'NexPad_Portable_Launcher.exe', 'NexPad-Portable.zip', 'NexPad_Setup.exe')
           if (Compare-Object $expected @($manifest.assets.name)) { throw 'Unexpected manifest assets' }
           $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $package 'NexPad-Portable.zip'))
@@ -72,7 +95,7 @@ jobs:
           foreach ($asset in $manifest.assets) {
             $file = Get-Item -LiteralPath (Join-Path $package $asset.name)
             if ($file.Length -ne $asset.bytes -or (Get-FileHash -LiteralPath $file.FullName).Hash -ine $asset.sha256) { throw "Invalid asset: $($asset.name)" }
-            Write-Output "::notice title=Experimental asset::$($asset.name) SHA256 $($asset.sha256)"
+            Write-Output "::notice title=Verified package asset::$($asset.name) SHA256 $($asset.sha256)"
           }
           $root = Join-Path $env:RUNNER_TEMP ('Проверка NexPad ' + [guid]::NewGuid())
           if (Test-Path -LiteralPath $root) { throw 'Fixture already exists' }
@@ -85,6 +108,7 @@ jobs:
           $payload = Join-Path $install 'NexPad.exe'
           $portable = Join-Path $package 'NexPad_Portable_Launcher.exe'
           if ((Get-FileHash -LiteralPath $payload).Hash -ne (Get-FileHash -LiteralPath $portable).Hash) { throw 'Different installed and Portable EXEs' }
+          if ((Get-FileHash -LiteralPath (Join-Path $package 'NexPad.exe')).Hash -ne (Get-FileHash -LiteralPath $portable).Hash) { throw 'Updater payload differs from Portable' }
           $maintenance = Join-Path $install 'NexPad.maintenance'
           if ((Get-FileHash -LiteralPath $maintenance).Hash -ne (Get-FileHash -LiteralPath $portable).Hash) { throw 'Maintenance worker differs from Portable' }
           if (-not (Test-Path -LiteralPath (Join-Path $install '.nexpad-ownership.json') -PathType Leaf)) { throw 'Ownership index was not registered' }
@@ -96,17 +120,17 @@ jobs:
           if ($uninstaller.Count -ne 1) { throw 'Unexpected uninstaller count' }
           $result = Start-Process -FilePath $uninstaller[0].FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru -WindowStyle Hidden
           if ($result.ExitCode -ne 0 -or (Test-Path -LiteralPath $payload) -or (Test-Path -LiteralPath $maintenance) -or -not (Test-Path -LiteralPath $sentinel)) { throw 'Standard uninstall failed or removed fixture data' }
-      - name: Upload Experimental packages
-        if: github.event_name == 'push' && github.ref == 'refs/heads/test'
+      - name: Upload verified channel packages
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
-          name: NexPad-Experimental-${{ github.sha }}
+          name: ${{ steps.package.outputs.artifact }}
           path: |
-            target/packages-test/NexPad_Portable_Launcher.exe
-            target/packages-test/NexPad_Setup.exe
-            target/packages-test/NexPad.exe
-            target/packages-test/NexPad-Portable.zip
-            target/packages-test/manifest-test.json
+            target/packages/NexPad_Portable_Launcher.exe
+            target/packages/NexPad_Setup.exe
+            target/packages/NexPad.exe
+            target/packages/NexPad-Portable.zip
+            target/packages/manifest-${{ steps.package.outputs.channel }}.json
           if-no-files-found: error
   release:
     needs: build
@@ -118,19 +142,46 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: NexPad-Windows
+          name: NexPad-Release-${{ github.sha }}
+          path: verified-packages
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $v = 'v' + (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $v) { throw 'Version mismatch' }
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read package version' }
+          $channel = 'stable'
+          $branch = 'main'
+          $identity = 'NexPad'
           $options = @()
           if ($env:GITHUB_REF -eq 'refs/heads/dev') {
-            $v = "$v-dev.$env:GITHUB_RUN_NUMBER"
+            $version = "$version-dev.$env:GITHUB_RUN_NUMBER"
+            $channel = 'preview'
+            $branch = 'dev'
+            $identity = 'NexPad.Preview'
             $options = @('--prerelease', '--latest=false')
           }
+          $v = "v$version"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $v) { throw 'Version mismatch' }
+          $package = Resolve-Path -LiteralPath 'verified-packages'
+          $manifest = Get-Content -LiteralPath (Join-Path $package "manifest-$channel.json") -Raw | ConvertFrom-Json
+          if ($manifest.channel -ne $channel -or $manifest.version -ne $version -or $manifest.commit -ne $env:GITHUB_SHA -or $manifest.branch -ne $branch -or $manifest.identity -ne $identity) { throw 'Release manifest provenance mismatch' }
+          $expected = @('NexPad.exe', 'NexPad_Portable_Launcher.exe', 'NexPad-Portable.zip', 'NexPad_Setup.exe')
+          if (Compare-Object $expected @($manifest.assets.name)) { throw 'Unexpected manifest assets' }
+          foreach ($asset in $manifest.assets) {
+            $file = Get-Item -LiteralPath (Join-Path $package $asset.name)
+            if ($file.Length -ne $asset.bytes -or (Get-FileHash -LiteralPath $file.FullName).Hash -ine $asset.sha256) { throw "Invalid release asset: $($asset.name)" }
+          }
+          if ((Get-FileHash -LiteralPath (Join-Path $package 'NexPad.exe')).Hash -ne (Get-FileHash -LiteralPath (Join-Path $package 'NexPad_Portable_Launcher.exe')).Hash) { throw 'Updater payload differs from Portable' }
           gh release view $v 2>$null
-          if ($LASTEXITCODE -eq 0) { exit 0 }
-          gh release create $v NexPad.exe --title "NexPad $v" --target $env:GITHUB_SHA --notes-file CHANGELOG.md @options
-
+          if ($LASTEXITCODE -eq 0) { throw "Release $v already exists; refusing to overwrite" }
+          $refs = @(git ls-remote --tags origin "refs/tags/$v" "refs/tags/$v^{}")
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to verify remote tag' }
+          if ($refs.Count -gt 0) {
+            $peeled = @($refs | Where-Object { $_ -like "*`trefs/tags/$v^{}" })
+            $pointed = if ($peeled.Count -eq 1) { ($peeled[0] -split '\s+')[0] } elseif ($refs.Count -eq 1) { ($refs[0] -split '\s+')[0] } else { throw 'Ambiguous remote tag' }
+            if ($pointed -ne $env:GITHUB_SHA) { throw "Existing tag $v points to another commit" }
+          }
+          $files = @('NexPad.exe', 'NexPad_Portable_Launcher.exe', 'NexPad_Setup.exe') | ForEach-Object { Join-Path $package $_ }
+          gh release create $v @files --title "NexPad $v" --target $env:GITHUB_SHA --notes-file CHANGELOG.md @options
+          if ($LASTEXITCODE -ne 0) { throw "Release publication failed: $v" }
