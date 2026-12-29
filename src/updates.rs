@@ -91,6 +91,14 @@ pub fn installed_version() -> Version {
     version.pre = semver::Prerelease::new(&format!("{prefix}.{}", env!("NP_BUILD"))).unwrap();
     version
 }
+#[test]
+fn experimental_ci_version_matches_the_installed_version() {
+    if let Ok(expected) = std::env::var("NEXPAD_EXPECTED_TEST_VERSION") {
+        assert_eq!(Channel::installed(), Channel::Test);
+        assert_eq!(installed_version().to_string(), expected);
+    }
+}
+
 #[derive(Deserialize, Clone, Debug)]
 pub struct Release {
     pub tag_name: String,

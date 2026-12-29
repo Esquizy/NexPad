@@ -67,7 +67,7 @@ $channels = @{
 }
 $identity = $channels[$Channel]
 $versionPattern = switch ($Channel) {
-    test { '^\d+\.\d+\.\d+-test\.0$' }
+    test { '^\d+\.\d+\.\d+-test\.(?:0|[1-9][0-9]*)$' }
     preview { '^\d+\.\d+\.\d+-dev\.\d+$' }
     stable { '^\d+\.\d+\.\d+$' }
 }
