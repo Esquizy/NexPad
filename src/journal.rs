@@ -50,6 +50,7 @@ struct Journal {
     folder: PathBuf,
     policy: Policy,
     active: Option<(String, FileId)>,
+    write_failed: bool,
 }
 
 static JOURNAL: Mutex<Option<Journal>> = Mutex::new(None);
@@ -139,6 +140,23 @@ fn entries(folder: &Path) -> io::Result<Vec<Entry>> {
 }
 
 impl Journal {
+    fn write(&mut self, line: &str, time: SystemTime) -> io::Result<()> {
+        let result = self.append(line, time);
+        self.write_failed = result.is_err();
+        result
+    }
+
+    fn check_write(&mut self) -> io::Result<()> {
+        // Keep the existing directory open so the probe cannot recreate a missing path.
+        let result = if self.folder.file_name().is_none() {
+            Err(io::Error::other("Выберите отдельную папку журналов"))
+        } else {
+            ownership::pin_directory(&self.folder)
+                .and_then(|_parents| crate::storage::verify_writable(&self.folder))
+        };
+        self.write_failed = result.is_err();
+        result
+    }
     fn append(&mut self, line: &str, time: SystemTime) -> io::Result<()> {
         let now = epoch(time);
         let line = line.replace(['\r', '\n'], " ");
@@ -259,19 +277,62 @@ pub fn set_policy(policy: Policy) {
     }
 }
 
-pub fn change_folder(target: &Path) -> io::Result<()> {
+pub fn write_failed() -> bool {
+    JOURNAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|state| state.write_failed)
+}
+
+pub fn check_write() -> io::Result<()> {
+    JOURNAL
+        .lock()
+        .map_err(|_| io::Error::other("Журнал занят"))?
+        .as_mut()
+        .ok_or_else(|| io::Error::other("Журнал недоступен"))?
+        .check_write()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FolderChange {
+    Complete,
+    NeedsConfirmation,
+}
+
+pub fn change_folder(target: &Path, allow_without_copy: bool) -> io::Result<FolderChange> {
     let mut guard = JOURNAL
         .lock()
         .map_err(|_| io::Error::other("Журнал занят"))?;
     let state = guard
         .as_mut()
         .ok_or_else(|| io::Error::other("Журнал недоступен"))?;
+    change_folder_to(
+        state,
+        target,
+        &crate::file("log-folder.json"),
+        allow_without_copy,
+    )
+}
+
+fn change_folder_to(
+    state: &mut Journal,
+    target: &Path,
+    settings: &Path,
+    allow_without_copy: bool,
+) -> io::Result<FolderChange> {
     directory(target)?;
     if state.folder.canonicalize().ok().as_deref() == Some(target.canonicalize()?.as_path()) {
-        return Ok(());
+        state.check_write()?;
+        return Ok(FolderChange::Complete);
     }
+    let inventory = match entries(&state.folder) {
+        Ok(inventory) => inventory,
+        Err(_) if allow_without_copy => Vec::new(),
+        Err(_) => return Ok(FolderChange::NeedsConfirmation),
+    };
+    let _parents = ownership::pin_directory(target)?;
     crate::storage::verify_writable(target)?;
-    let inventory = entries(&state.folder)?;
     let mut created = Vec::new();
     let result = (|| {
         for entry in inventory {
@@ -282,13 +343,13 @@ pub fn change_folder(target: &Path) -> io::Result<()> {
             created.push((entry.name, ownership::file_id(&file)?));
         }
         let bytes = serde_json::to_vec(target)?;
-        let settings = crate::file("log-folder.json");
+
         let staged = settings.with_extension(format!("{}.tmp", std::process::id()));
-        let claim = crate::storage::can_claim(&settings);
+        let claim = crate::storage::initialized() && crate::storage::can_claim(settings);
         fs::write(&staged, bytes)?;
-        fs::rename(&staged, &settings)?;
+        fs::rename(&staged, settings)?;
         if claim {
-            let _ = crate::storage::record(&settings, "settings");
+            let _ = crate::storage::record(settings, "settings");
         }
         Ok(())
     })();
@@ -298,13 +359,16 @@ pub fn change_folder(target: &Path) -> io::Result<()> {
         }
         return Err(error);
     }
-    for (name, _) in created {
-        let _ = crate::storage::record(&target.join(name), "journal");
+    if crate::storage::initialized() {
+        for (name, _) in created {
+            let _ = crate::storage::record(&target.join(name), "journal");
+        }
     }
 
     state.folder = target.to_owned();
     state.active = None;
-    Ok(())
+    state.write_failed = false;
+    Ok(FolderChange::Complete)
 }
 
 pub fn log(msg: &str) {
@@ -313,10 +377,7 @@ pub fn log(msg: &str) {
     };
     let Some(state) = guard.as_mut() else { return };
     let time = SystemTime::now();
-    if !state.folder.is_dir() {
-        return;
-    }
-    let _ = state.append(&format!("{} [NexPad] {msg}", epoch(time)), time);
+    let _ = state.write(&format!("{} [NexPad] {msg}", epoch(time)), time);
 }
 
 pub fn init(policy: Policy) {
@@ -335,6 +396,7 @@ pub fn init(policy: Policy) {
         folder,
         policy: policy.bounded(),
         active: None,
+        write_failed: false,
     });
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
@@ -351,6 +413,83 @@ pub fn init(policy: Policy) {
         original(p);
     }));
     log(&format!("INFO startup v{}", env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn unavailable_log_folder_recovers_at_the_same_path() {
+    let root = std::env::temp_dir().join(format!(
+        "nexpad-log-missing-{}",
+        ownership::new_id().unwrap()
+    ));
+    fs::create_dir(&root).unwrap();
+    let folder = root.join("Внешние журналы");
+    let mut journal = Journal {
+        folder: folder.clone(),
+        policy: Policy::default(),
+        active: None,
+        write_failed: false,
+    };
+
+    assert!(journal.write("missing", SystemTime::now()).is_err());
+    assert!(journal.write_failed);
+    assert!(journal.check_write().is_err());
+    assert!(!folder.exists());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+    fs::create_dir(&folder).unwrap();
+    journal.write("reconnected", SystemTime::now()).unwrap();
+    assert!(!journal.write_failed);
+    assert_eq!(journal.folder, folder);
+    assert_eq!(entries(&folder).unwrap().len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unsuitable_log_path_requires_consent_before_changing_location() {
+    let root = std::env::temp_dir().join(format!(
+        "nexpad-log-switch-{}",
+        ownership::new_id().unwrap()
+    ));
+    fs::create_dir(&root).unwrap();
+    let blocked = root.join("Выбранная папка");
+    let settings = root.join("log-folder.json");
+    let target = root.join("Новые журналы");
+    fs::write(&blocked, "посторонний файл").unwrap();
+    fs::write(&settings, serde_json::to_vec(&blocked).unwrap()).unwrap();
+    fs::create_dir(&target).unwrap();
+    let mut journal = Journal {
+        folder: blocked.clone(),
+        policy: Policy::default(),
+        active: None,
+        write_failed: false,
+    };
+
+    assert!(journal.write("blocked", SystemTime::now()).is_err());
+    assert!(journal.write_failed);
+    assert_eq!(
+        change_folder_to(&mut journal, &target, &settings, false).unwrap(),
+        FolderChange::NeedsConfirmation
+    );
+    assert_eq!(journal.folder, blocked);
+    assert_eq!(
+        serde_json::from_slice::<PathBuf>(&fs::read(&settings).unwrap()).unwrap(),
+        blocked
+    );
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+    assert_eq!(
+        change_folder_to(&mut journal, &target, &settings, true).unwrap(),
+        FolderChange::Complete
+    );
+    assert!(!journal.write_failed);
+    assert_eq!(
+        serde_json::from_slice::<PathBuf>(&fs::read(&settings).unwrap()).unwrap(),
+        target
+    );
+    journal.write("new location", SystemTime::now()).unwrap();
+    assert_eq!(fs::read_to_string(blocked).unwrap(), "посторонний файл");
+    assert_eq!(entries(&target).unwrap().len(), 1);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -372,6 +511,7 @@ fn rotates_owned_logs_and_preserves_foreign_files() {
             total_mib: 2,
         },
         active: None,
+        write_failed: false,
     };
     journal.append(&"x".repeat(900_000), now).unwrap();
     journal

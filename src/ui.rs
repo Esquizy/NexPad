@@ -1239,22 +1239,14 @@ impl App {
                 .on_hover_text("При достижении лимита сначала удаляются старые закрытые журналы NexPad.");
             let logs = journal::folder();
             u.label(format!("Журналы · {}", logs.display()));
-            if !logs.is_dir() {
-                u.colored_label(Color32::LIGHT_RED, "Папка журналов недоступна");
-            }
+            self.journal_warning(u, !logs.is_dir());
             u.horizontal_wrapped(|u| {
                 if u.button("Открыть журналы").clicked() && !shell::open(&logs.to_string_lossy())
                 {
                     self.say("Не удалось открыть папку журналов", true);
                 }
-                if u.button("Перенести журналы…").clicked() {
-                    if let Some(path) = shell::choose_folder("Куда перенести журналы NexPad?")
-                    {
-                        self.result(
-                            journal::change_folder(&path).map_err(|e| e.to_string()),
-                            "Журналы перенесены. Исходные файлы сохранены",
-                        );
-                    }
+                if u.button("Выбрать папку журналов…").clicked() {
+                    self.choose_log_folder();
                 }
                 if u.button("Создать ярлык в папке…").clicked() {
                     if let Some(path) = shell::choose_folder("Где создать ярлык NexPad?")
@@ -1470,6 +1462,11 @@ impl App {
         }
 
         box_ui(u, "Журнал для отправки", |u| {
+            if self.journal_warning(u, !journal::folder().is_dir())
+                && u.button("Выбрать папку журналов…").clicked()
+            {
+                self.choose_log_folder();
+            }
             muted(
                 u,
                 "В копию попадают только известные события. Отправка выполняется вручную.",
@@ -1505,6 +1502,49 @@ impl App {
                 }
             }
         });
+    }
+
+    fn journal_warning(&mut self, u: &mut Ui, folder_missing: bool) -> bool {
+        if !folder_missing && !journal::write_failed() {
+            return false;
+        }
+        u.colored_label(
+            Color32::LIGHT_RED,
+            "Запись журнала приостановлена. Проверьте доступ к выбранной папке.",
+        );
+        if u.button("Проверить запись").clicked() {
+            if journal::check_write().is_ok() {
+                self.shared_log = journal::shareable_latest().map_err(|e| e.to_string());
+            }
+        }
+        true
+    }
+
+    fn choose_log_folder(&mut self) {
+        let Some(path) = shell::choose_folder("Куда сохранять журналы NexPad?")
+        else {
+            return;
+        };
+        let result = match journal::change_folder(&path, false) {
+            Ok(journal::FolderChange::Complete) => Ok(()),
+            Ok(journal::FolderChange::NeedsConfirmation) => {
+                if shell::message(
+                    "Прежнюю папку журналов не удалось прочитать. Начать запись в выбранную папку без копирования прежних журналов?",
+                    true,
+                ) != 6 {
+                    return;
+                }
+                journal::change_folder(&path, true).map(|_| ())
+            }
+            Err(error) => Err(error),
+        };
+        if result.is_ok() {
+            self.shared_log = journal::shareable_latest().map_err(|e| e.to_string());
+        }
+        self.result(
+            result.map_err(|e| e.to_string()),
+            "Папка журналов сохранена",
+        );
     }
 
     fn about(&mut self, u: &mut Ui) {
