@@ -12,23 +12,50 @@ param(
     [string] $KnownIssues
 )
 
-function Write-WizardImage([string] $OutputPath) {
+function Write-WizardPortraits([string] $PortraitDirectory, [string] $OutputDirectory) {
     Add-Type -AssemblyName System.Drawing.Common
-    $portrait = [Drawing.Image]::FromFile((Join-Path $PSScriptRoot '..\docs\team\nika.jpg'))
-    $bitmap = [Drawing.Bitmap]::new(164, 314)
-    $canvas = [Drawing.Graphics]::FromImage($bitmap)
+    $pages = @(
+        @{ Key = 'welcome'; Source = 'team-lead-nika.png'; Name = 'Ника'; Role = 'Руководитель' }
+        @{ Key = 'info'; Source = 'designer-lina.png' }
+        @{ Key = 'directory'; Source = 'developer-ray.png' }
+        @{ Key = 'tasks'; Source = 'docs-coordinator-nora.png' }
+        @{ Key = 'ready'; Source = 'release-manager-vega.png' }
+        @{ Key = 'finished'; Source = 'qa-tester-yuna.png'; Name = 'Юна'; Role = 'Тестировщик' }
+    )
+    $accent = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(164, 222, 214))
+    $nameFont = [Drawing.Font]::new('Segoe UI', 22, [Drawing.FontStyle]::Bold, [Drawing.GraphicsUnit]::Pixel)
+    $roleFont = [Drawing.Font]::new('Segoe UI', 17, [Drawing.FontStyle]::Bold, [Drawing.GraphicsUnit]::Pixel)
     try {
-        $canvas.Clear([Drawing.Color]::FromArgb(20, 31, 35))
-        $canvas.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-        $height = [int](148 * $portrait.Height / $portrait.Width)
-        $canvas.DrawImage($portrait, 8, [int]((314 - $height) / 2), 148, $height)
-        $accent = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(164, 222, 214))
-        try { $canvas.FillRectangle($accent, 8, 262, 148, 4) } finally { $accent.Dispose() }
-        $bitmap.Save($OutputPath, [Drawing.Imaging.ImageFormat]::Bmp)
+        foreach ($page in $pages) {
+            $portrait = [Drawing.Image]::FromFile((Join-Path $PortraitDirectory $page.Source))
+            $height = if ($page.Name) { 314 } else { 164 }
+            $photoHeight = if ($page.Name) { 244 } else { 164 }
+            $bitmap = [Drawing.Bitmap]::new(164, $height)
+            $canvas = [Drawing.Graphics]::FromImage($bitmap)
+            try {
+                $canvas.Clear([Drawing.Color]::FromArgb(20, 31, 35))
+                $canvas.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                $scale = [Math]::Max(164.0 / $portrait.Width, $photoHeight / [double]$portrait.Height)
+                $width = [int](164 / $scale)
+                $cropHeight = [int]($photoHeight / $scale)
+                $source = [Drawing.Rectangle]::new(([int](($portrait.Width - $width) / 2)), ([int](($portrait.Height - $cropHeight) / 2)), $width, $cropHeight)
+                $target = [Drawing.Rectangle]::new(0, 0, 164, $photoHeight)
+                $canvas.DrawImage($portrait, $target, $source, [Drawing.GraphicsUnit]::Pixel)
+                if ($page.Name) {
+                    $canvas.DrawString($page.Name, $nameFont, $accent, 8, 250)
+                    $canvas.DrawString($page.Role, $roleFont, $accent, 8, 278)
+                }
+                $bitmap.Save((Join-Path $OutputDirectory "$($page.Key).bmp"), [Drawing.Imaging.ImageFormat]::Bmp)
+            } finally {
+                $canvas.Dispose()
+                $bitmap.Dispose()
+                $portrait.Dispose()
+            }
+        }
     } finally {
-        $canvas.Dispose()
-        $bitmap.Dispose()
-        $portrait.Dispose()
+        $roleFont.Dispose()
+        $nameFont.Dispose()
+        $accent.Dispose()
     }
 }
 
@@ -91,13 +118,17 @@ Compress-Archive -LiteralPath $zipInputs -DestinationPath (Join-Path $destinatio
 
 $assetNames = @('NexPad.exe', $portableName, $zipName)
 if (-not $PortableOnly) {
-    $wizardImage = Join-Path $destination.FullName 'wizard-portrait.bmp'
+    $wizardAssets = (New-Item -ItemType Directory -Path (Join-Path $destination.FullName 'wizard-assets')).FullName
     try {
-        Write-WizardImage $wizardImage
-        & $Iscc "/DIdentity=$($identity.Identity)" "/DChannelLabel=$($identity.Label)" "/DVersion=$Version" "/DPayload=$($destination.FullName)" "/DWizardPortrait=$wizardImage" "/O$($destination.FullName)" (Join-Path $PSScriptRoot 'NexPad.iss')
+        Write-WizardPortraits (Join-Path $PSScriptRoot 'portraits') $wizardAssets
+        & $Iscc "/DIdentity=$($identity.Identity)" "/DChannelLabel=$($identity.Label)" "/DVersion=$Version" "/DPayload=$($destination.FullName)" "/DWizardAssets=$wizardAssets" "/O$($destination.FullName)" (Join-Path $PSScriptRoot 'NexPad.iss')
         if ($LASTEXITCODE -ne 0) { throw "ISCC завершился с кодом $LASTEXITCODE." }
     } finally {
-        if (Test-Path -LiteralPath $wizardImage) { Remove-Item -LiteralPath $wizardImage }
+        foreach ($name in @('welcome','info','directory','tasks','ready','finished')) {
+            $file = Join-Path $wizardAssets "$name.bmp"
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+        }
+        Remove-Item -LiteralPath $wizardAssets
     }
     $assetNames += 'NexPad_Setup.exe'
 }

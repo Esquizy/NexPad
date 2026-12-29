@@ -17,7 +17,7 @@ WizardStyle=modern dark
 WizardStyle=modern
 #endif
 DisableWelcomePage=no
-WizardImageFile={#WizardPortrait}
+WizardImageFile={#WizardAssets}\welcome.bmp
 InfoBeforeFile=Setup-Info.ru.txt
 CloseApplications=no
 ; Earlier Setup versions recorded paths for unconditional deletion.
@@ -33,12 +33,47 @@ Name: "desktopicon"; Description: "Создать ярлык на рабочем
 Name: "{app}\data\logs"; Flags: uninsneveruninstall
 
 [Files]
+Source: "{#WizardAssets}\info.bmp"; Flags: dontcopy
+Source: "{#WizardAssets}\directory.bmp"; Flags: dontcopy
+Source: "{#WizardAssets}\tasks.bmp"; Flags: dontcopy
+Source: "{#WizardAssets}\ready.bmp"; Flags: dontcopy
+Source: "{#WizardAssets}\finished.bmp"; Flags: dontcopy
 Source: "{#Payload}\NexPad.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Payload}\NexPad.exe"; DestDir: "{app}"; DestName: "NexPad.maintenance"; Flags: ignoreversion uninsneveruninstall
 
 [Code]
 var
   WorkerPath, PlanPath: String;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  ImageName, Caption, ImagePath: String;
+begin
+  if WizardSilent then Exit;
+  case CurPageID of
+    wpInfoBefore: begin ImageName := 'info'; Caption := 'Информация · Лина, дизайнер'; end;
+    wpSelectDir: begin ImageName := 'directory'; Caption := 'Папка · Рэй, разработчик'; end;
+    wpSelectTasks: begin ImageName := 'tasks'; Caption := 'Опции · Нора, документация'; end;
+    wpReady: begin ImageName := 'ready'; Caption := 'Проверка · Вега, релиз-менеджер'; end;
+    wpFinished: ImageName := 'finished';
+  else
+    Exit;
+  end;
+  ImageName := ImageName + '.bmp';
+  ImagePath := ExpandConstant('{tmp}\' + ImageName);
+  try
+    if not FileExists(ImagePath) then ExtractTemporaryFile(ImageName);
+    if CurPageID = wpFinished then
+      WizardForm.WizardBitmapImage2.Bitmap.LoadFromFile(ImagePath)
+    else
+    begin
+      WizardForm.WizardSmallBitmapImage.Bitmap.LoadFromFile(ImagePath);
+      WizardForm.PageNameLabel.Caption := Caption;
+    end;
+  except
+    Log('Could not load optional NexPad wizard portrait');
+  end;
+end;
 
 function IsWorker(const Path: String): Boolean;
 begin
