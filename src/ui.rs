@@ -338,19 +338,12 @@ fn card(u: &mut Ui, i: usize, app: &App, active: bool) -> (bool, bool) {
         .inner
 }
 
-fn release_status(
-    channel: updates::Channel,
-    checking: bool,
-    failed: bool,
-    checked: bool,
-) -> &'static str {
-    if channel == updates::Channel::Test {
-        "Сборка недоступна через обновления"
-    } else if checking {
+fn release_status(check: &crate::ReleaseCheck) -> &str {
+    if check.pending.is_some() {
         "Проверяем…"
-    } else if failed {
-        "Не удалось загрузить сведения"
-    } else if checked {
+    } else if let Some(error) = &check.error {
+        error
+    } else if check.checked.is_some() {
         "В этом канале пока нет выпусков"
     } else {
         "Ещё не проверено"
@@ -375,25 +368,17 @@ fn notes_link(
 
 #[test]
 fn release_status_separates_first_check_pending_empty_and_error() {
-    use updates::Channel::*;
-    for channel in [Main, Dev] {
-        assert_eq!(
-            release_status(channel, false, false, false),
-            "Ещё не проверено"
-        );
-        assert_eq!(release_status(channel, true, true, false), "Проверяем…");
-        assert_eq!(
-            release_status(channel, false, false, true),
-            "В этом канале пока нет выпусков"
-        );
-        assert_eq!(
-            release_status(channel, false, true, true),
-            "Не удалось загрузить сведения"
-        );
-    }
+    let mut check = crate::ReleaseCheck::default();
+    assert_eq!(release_status(&check), "Ещё не проверено");
+    check.pending = Some(std::sync::mpsc::channel().1);
+    assert_eq!(release_status(&check), "Проверяем…");
+    check.pending = None;
+    check.checked = Some(std::time::Instant::now());
+    assert_eq!(release_status(&check), "В этом канале пока нет выпусков");
+    check.error = Some("Репозиторий экспериментальных выпусков недоступен".into());
     assert_eq!(
-        release_status(Test, true, true, true),
-        "Сборка недоступна через обновления"
+        release_status(&check),
+        "Репозиторий экспериментальных выпусков недоступен"
     );
 }
 
@@ -908,7 +893,7 @@ impl App {
     }
 
     fn update_channels(&mut self, u: &mut Ui) {
-        use updates::Channel;
+        use updates::{Channel, Source};
 
         heading(u, "Обновления");
         box_ui(u, "Канал обновлений", |u| {
@@ -916,28 +901,28 @@ impl App {
             let version = updates::installed_version();
             u.label(format!("Выбранный канал · {}", self.cfg.channel.label()));
             u.label(format!("Установлено · {} · v{version}", installed.label()));
-            let check_label = if self.checks.is_some() {
-                "Проверка…"
-            } else if self.releases_error.is_some() {
-                "Повторить"
+            let checking = self
+                .release_checks
+                .iter()
+                .any(|check| check.pending.is_some());
+            let check_label = if checking {
+                "Проверяем…"
             } else {
                 "Проверить обновления"
             };
             if u.add_enabled(
-                self.checks.is_none() && self.install.is_none(),
+                !checking && self.install.is_none(),
                 Button::new(check_label),
             )
             .clicked()
             {
-                self.checks = Some(updates::check());
-            }
-            if self.checks.is_none() {
-                if let Some(error) = &self.releases_error {
-                    u.colored_label(Color32::LIGHT_RED, "Не удалось загрузить сведения")
-                        .on_hover_text(error);
+                for source in Source::ALL {
+                    self.check_releases(source);
                 }
             }
-            if let Some(checked) = self.releases_checked {
+            if let Some(checked) =
+                self.release_checks[Source::for_channel(self.cfg.channel).index()].checked
+            {
                 muted(
                     u,
                     format!(
@@ -954,6 +939,8 @@ impl App {
                     .find(|r| r.channel() == Some(channel))
                     .cloned();
                 box_ui(u, channel.label(), |u| {
+                    let source = Source::for_channel(channel);
+                    let check = &self.release_checks[source.index()];
                     if channel == installed {
                         u.colored_label(MINT, format!("Установлено · v{version}"));
                     }
@@ -971,19 +958,16 @@ impl App {
                                 .unwrap_or("Дата выпуска недоступна"),
                         );
 
+                        if let Some(error) = &check.error {
+                            muted(u, error);
+                        }
                         if !release.compatible() {
                             muted(u, "Эта версия использует прежнее хранилище данных");
+                        } else if channel == Channel::Test && !release.has_verified_asset() {
+                            muted(u, "В выпуске нет EXE с проверяемым размером и SHA-256.");
                         }
                     } else {
-                        muted(
-                            u,
-                            release_status(
-                                channel,
-                                self.checks.is_some(),
-                                self.releases_error.is_some(),
-                                self.releases_checked.is_some(),
-                            ),
-                        );
+                        muted(u, release_status(check));
                     }
                     jump_to_notes |= notes_link(u, channel, &mut self.notes_channel).clicked();
                     if channel != self.cfg.channel
@@ -1026,7 +1010,7 @@ impl App {
                         .and_then(|date| date.get(..10))
                         .unwrap_or("Дата выпуска недоступна")
                 ));
-                muted(u, "Источник · выпуски NexPad на GitHub");
+                muted(u, format!("GitHub · {}", release.source.repository()));
                 if let Some(notes) = release.body.as_deref().filter(|s| !s.trim().is_empty()) {
                     let description = match notes_channel {
                         Channel::Main => "Основные изменения",
@@ -1055,10 +1039,7 @@ impl App {
                 muted(
                     u,
                     release_status(
-                        notes_channel,
-                        self.checks.is_some(),
-                        self.releases_error.is_some(),
-                        self.releases_checked.is_some(),
+                        &self.release_checks[Source::for_channel(notes_channel).index()],
                     ),
                 );
             }
@@ -1078,9 +1059,9 @@ impl App {
                     }
                 };
                 let warning = if target_release.is_some_and(Release::older) {
-                    "Целевая сборка старше установленной. Перед откатом экспортируйте профили."
+                    format!("{warning}\nЦелевая сборка старше установленной. Перед откатом экспортируйте профили.")
                 } else {
-                    warning
+                    warning.to_owned()
                 };
                 let prompt = format!(
                     "Установлено · {} · v{version}
@@ -1096,6 +1077,7 @@ impl App {
                         self.notes_channel = None;
                         self.channel_prompt = None;
                         self.downgrade_prompt = None;
+                        self.persist();
                     }
                     Some(false) => self.channel_prompt = None,
                     None => {}
@@ -1106,11 +1088,15 @@ impl App {
                     ProgressBar::new(self.download.load(Ordering::Relaxed) as f32 / 100.)
                         .show_percentage(),
                 );
-            } else if let Some(release) = self
-                .releases
-                .iter()
-                .find(|r| r.available(self.cfg.channel))
-                .cloned()
+            } else if let Some(release) =
+                updates::install_candidate(&self.releases, self.cfg.channel)
+                    .filter(|release| {
+                        release.source != Source::Experimental
+                            || self.release_checks[Source::Experimental.index()]
+                                .pending
+                                .is_none()
+                    })
+                    .cloned()
             {
                 if self.original.is_some() {
                     muted(
