@@ -174,15 +174,30 @@ fn startup_command(exe: &std::path::Path) -> String {
 }
 
 pub fn registered() -> bool {
-    use winreg::{enums::*, RegKey};
-
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
+    registered_for(&exe)
+}
+
+pub fn registered_for(exe: &std::path::Path) -> bool {
+    use winreg::{enums::*, RegKey};
+
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(RUN)
         .and_then(|key| key.get_value::<String, _>("NexPad"))
-        .is_ok_and(|value| value == startup_command(&exe))
+        .is_ok_and(|value| value == startup_command(exe))
+}
+
+pub fn remove_registered_for(exe: &std::path::Path) -> std::io::Result<()> {
+    use winreg::{enums::*, RegKey};
+
+    if registered_for(exe) {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(RUN, KEY_SET_VALUE)?
+            .delete_value("NexPad")?;
+    }
+    Ok(())
 }
 
 pub fn startup(enable: bool) -> std::io::Result<()> {
@@ -201,19 +216,28 @@ pub fn startup(enable: bool) -> std::io::Result<()> {
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                key.set_value("NexPad", &command)?
+                key.set_value("NexPad", &command)?;
+                crate::ownership::autostart(true)?;
             }
             Err(error) => return Err(error),
         }
-        crate::storage::record_autostart(Some(exe));
     } else if registered() {
         user.open_subkey_with_flags(RUN, KEY_SET_VALUE)?
             .delete_value("NexPad")?;
-        crate::storage::record_autostart(None);
+        crate::ownership::autostart(false)?;
     }
     Ok(())
 }
 pub fn shortcut(directory: Option<&std::path::Path>) -> windows::core::Result<()> {
+    let exe = std::env::current_exe()?;
+    let path = shortcut_for(directory, &exe)?;
+    crate::storage::record(&path, "shortcut").map_err(windows::core::Error::from)
+}
+
+pub fn shortcut_for(
+    directory: Option<&std::path::Path>,
+    exe: &std::path::Path,
+) -> windows::core::Result<std::path::PathBuf> {
     use windows::{
         core::{Interface, HSTRING},
         Win32::{System::Com::*, UI::Shell::*},
@@ -228,8 +252,11 @@ pub fn shortcut(directory: Option<&std::path::Path>) -> windows::core::Result<()
             std::path::PathBuf::from(text?)
         };
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
+        let _guards = crate::ownership::pin_directory(&dir)?;
         link.SetPath(&HSTRING::from(exe.as_os_str()))?;
+        if let Some(parent) = exe.parent() {
+            link.SetWorkingDirectory(&HSTRING::from(parent.as_os_str()))?;
+        }
         let persist: IPersistFile = link.cast()?;
         let mut dest = dir.join("NexPad.lnk");
         for i in 2..1000 {
@@ -243,9 +270,17 @@ pub fn shortcut(directory: Option<&std::path::Path>) -> windows::core::Result<()
                 0x80070050_u32 as i32,
             )));
         }
-        link.SetRelativePath(&HSTRING::from(dest.as_os_str()), 0)?;
-        persist.Save(&HSTRING::from(dest.as_os_str()), true)?;
-        crate::storage::record(&dest, "shortcut").map_err(windows::core::Error::from)
+        let _ = link.SetRelativePath(&HSTRING::from(dest.as_os_str()), 0);
+        let stage = dir.join(format!(".NexPad-{}.lnk", crate::ownership::new_id()?));
+        persist.Save(&HSTRING::from(stage.as_os_str()), true)?;
+        use std::os::windows::ffi::OsStrExt;
+        let from: Vec<_> = stage.as_os_str().encode_wide().chain([0]).collect();
+        let to: Vec<_> = dest.as_os_str().encode_wide().chain([0]).collect();
+        if windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0) == 0
+        {
+            return Err(windows::core::Error::from_thread());
+        }
+        Ok(dest)
     }
 }
 pub fn dialog(save: bool, diagnostic: bool) -> Option<std::path::PathBuf> {

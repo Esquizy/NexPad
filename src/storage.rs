@@ -1,55 +1,26 @@
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::OnceLock,
 };
 
 static DATA: OnceLock<PathBuf> = OnceLock::new();
 const DATA_DIR: &str = "data";
 const CHANNEL_OFFER: &str = "NexPad.channel";
 const ROOT_SETTINGS: &str = "NexPad.data-root.json";
-const OWNERSHIP: &str = "owned-files.json";
-static OWNERSHIP_LOCK: Mutex<()> = Mutex::new(());
-
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-struct Ownership {
-    files: std::collections::BTreeMap<PathBuf, String>,
-    autostart_target: Option<PathBuf>,
-}
-
-fn update_ownership(update: impl FnOnce(&mut Ownership)) -> io::Result<()> {
-    let _guard = OWNERSHIP_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("Список файлов занят"))?;
-    let path = data().join(OWNERSHIP);
-    let mut list = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ownership::default(),
-        Err(error) => return Err(error),
-    };
-    update(&mut list);
-    let staged = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&staged, serde_json::to_vec_pretty(&list)?)?;
-    fs::rename(&staged, path)
-}
-
 pub fn record(path: &Path, kind: &str) -> io::Result<()> {
-    update_ownership(|list| {
-        list.files.insert(path.to_owned(), kind.into());
-    })
+    crate::ownership::remember(path, kind)
+}
+
+pub fn can_claim(path: &Path) -> bool {
+    program_root().is_ok_and(|root| crate::ownership::can_replace(&root, path))
 }
 
 pub fn forget(path: &Path) {
-    let _ = update_ownership(|list| {
-        list.files.remove(path);
-    });
+    crate::ownership::forget(path);
 }
-
-pub fn record_autostart(exe: Option<PathBuf>) {
-    let _ = update_ownership(|list| list.autostart_target = exe);
-}
-
 pub fn program_root() -> io::Result<PathBuf> {
     std::env::current_exe()?
         .parent()
@@ -59,7 +30,8 @@ pub fn program_root() -> io::Result<PathBuf> {
 
 fn default_data(root: &Path) -> PathBuf {
     let packaged = root.join(DATA_DIR);
-    if packaged.is_dir()
+    if crate::ownership::is_installed(root)
+        || packaged.is_dir()
         || root
             .file_name()
             .and_then(|name| name.to_str())
@@ -125,46 +97,40 @@ pub fn move_data(target: &Path) -> io::Result<bool> {
             copy_new(&path, &stage.join(name))?;
         }
     }
-    let manifest = source.join(OWNERSHIP);
-    let mut ownership: Ownership = if manifest.is_file() {
-        serde_json::from_slice(&fs::read(manifest)?)?
-    } else {
-        Ownership::default()
-    };
-    for name in [
+    let copied: Vec<_> = [
         "profiles.json",
         "settings",
         "log-folder.json",
         "profiles-invalid.json",
-    ] {
-        if stage.join(name).is_file() {
-            ownership.files.insert(
-                target.join(name),
-                if name == "profiles.json" {
-                    "profiles"
-                } else {
-                    "settings"
-                }
-                .into(),
-            );
-        }
-    }
+    ]
+    .into_iter()
+    .filter(|name| stage.join(name).is_file())
+    .collect();
     let source_logs = source.join("logs");
-    if source_logs.is_dir() {
-        for name in crate::journal::copy_default_logs(&source_logs, &stage.join("logs"))? {
-            ownership
-                .files
-                .insert(target.join("logs").join(name), "journal".into());
-        }
-    }
-    fs::write(
-        stage.join(OWNERSHIP),
-        serde_json::to_vec_pretty(&ownership)?,
-    )?;
+    let logs = if source_logs.is_dir() {
+        crate::journal::copy_default_logs(&source_logs, &stage.join("logs"))?
+    } else {
+        Vec::new()
+    };
     fs::rename(&stage, &target)?;
-    let staged = root.join(format!("NexPad.data-root.{}.tmp", std::process::id()));
+
+    let locator = root.join(ROOT_SETTINGS);
+    let known_locator = can_claim(&locator);
+    let staged = root.join(format!(
+        "NexPad.data-root.{}.tmp",
+        crate::ownership::new_id()?
+    ));
     fs::write(&staged, serde_json::to_vec(&target)?)?;
-    fs::rename(&staged, root.join(ROOT_SETTINGS))?;
+    fs::rename(&staged, &locator)?;
+    for name in copied {
+        let _ = record(&target.join(name), "settings");
+    }
+    for name in logs {
+        let _ = record(&target.join("logs").join(name), "journal");
+    }
+    if known_locator {
+        let _ = record(&locator, "settings");
+    }
     Ok(true)
 }
 
@@ -215,22 +181,43 @@ pub fn data() -> &'static Path {
 
 pub fn copy_new(source: &Path, target: &Path) -> io::Result<()> {
     let mut input = File::open(source)?;
+    let _guards = crate::ownership::pin_directory(
+        target
+            .parent()
+            .ok_or_else(|| io::Error::other("Нет папки назначения"))?,
+    )?;
     let mut output = File::create_new(target)?;
+    let id = crate::ownership::file_id(&output).ok();
     let result = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
     drop(output);
     if result.is_err() {
-        let _ = fs::remove_file(target);
+        if let Some(id) = id {
+            let _ = crate::ownership::remove_identified(target, id);
+        }
     }
     result
 }
 
 pub fn verify_writable(folder: &Path) -> io::Result<()> {
+    let ancestor = folder
+        .ancestors()
+        .find(|p| p.symlink_metadata().is_ok())
+        .ok_or_else(|| io::Error::other("Исходный каталог недоступен"))?;
+    let _parents = crate::ownership::pin_directory(ancestor)?;
     fs::create_dir_all(folder)?;
-    let probe = folder.join(format!(".nexpad-write-check-{}", std::process::id()));
-    File::create_new(&probe)?;
-    fs::remove_file(probe)
+    let _guards = crate::ownership::pin_directory(folder)?;
+    let probe = folder.join(format!(
+        ".nexpad-write-check-{}",
+        crate::ownership::new_id()?
+    ));
+    let _probe = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE)
+        .open(probe)?;
+    Ok(())
 }
-
 fn prepare(root: &Path) -> io::Result<PathBuf> {
     verify_writable(root)?;
     let data = root.join(DATA_DIR);
@@ -247,9 +234,13 @@ fn migrate(data: &Path, old: &Path) -> io::Result<()> {
     for name in ["profiles.json", "settings"] {
         let src = old.join(name);
         if src.is_file() {
-            match copy_new(&src, &data.join(name)) {
+            let target = data.join(name);
+            match copy_new(&src, &target) {
+                Ok(()) => {
+                    let _ = record(&target, "settings");
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                result => result?,
+                Err(error) => return Err(error),
             }
         }
     }
@@ -276,6 +267,7 @@ pub fn initialize() -> io::Result<bool> {
             let default = default_data(root);
             match verify_writable(&default) {
                 Ok(()) => default,
+                Err(error) if crate::ownership::is_installed(root) => return Err(error),
                 Err(initial_error) => loop {
                     crate::shell::message(
                         &format!(

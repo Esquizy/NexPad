@@ -2,19 +2,16 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileDispositionInfo, SetFileInformationByHandle, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 
+use crate::ownership::{self, FileId};
 const MIB: u64 = 1024 * 1024;
 const DAY: u64 = 24 * 60 * 60;
 const PREFIX: &str = "NexPad-journal-";
@@ -52,7 +49,7 @@ impl Policy {
 struct Journal {
     folder: PathBuf,
     policy: Policy,
-    active: Option<String>,
+    active: Option<(String, FileId)>,
 }
 
 static JOURNAL: Mutex<Option<Journal>> = Mutex::new(None);
@@ -64,23 +61,17 @@ fn epoch(time: SystemTime) -> u64 {
 }
 
 fn directory(path: &Path) -> io::Result<()> {
-    if !path.is_absolute() || path.parent().is_none() {
+    if path.file_name().is_none() {
         return Err(io::Error::other("Выберите отдельную папку журналов"));
     }
-    for dir in path.ancestors() {
-        let meta = fs::symlink_metadata(dir)?;
-        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("Путь к журналам содержит перенаправление"));
-        }
-    }
-    Ok(())
+    ownership::pin_directory(path).map(|_| ())
 }
-
 #[derive(Clone)]
 struct Entry {
     name: String,
     created: u64,
     size: u64,
+    id: FileId,
 }
 
 fn signature(name: &str) -> String {
@@ -110,6 +101,7 @@ fn open_log(path: &Path) -> io::Result<File> {
 
 fn entries(folder: &Path) -> io::Result<Vec<Entry>> {
     directory(folder)?;
+    let _guards = ownership::pin_directory(folder)?;
     let mut entries = Vec::new();
     for item in fs::read_dir(folder)? {
         let item = item?;
@@ -130,11 +122,15 @@ fn entries(folder: &Path) -> io::Result<Vec<Entry>> {
         let Ok(mut file) = open_log(&item.path()) else {
             continue;
         };
+        let Ok(id) = ownership::file_id(&file) else {
+            continue;
+        };
         if identified(&mut file, &name)? {
             entries.push(Entry {
                 name,
                 created,
                 size: file.metadata()?.len(),
+                id,
             });
         }
     }
@@ -142,45 +138,35 @@ fn entries(folder: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn remove_closed(folder: &Path, name: &str) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::GENERIC_READ;
-
-    let mut file = OpenOptions::new()
-        .access_mode(GENERIC_READ | 0x0001_0000) // DELETE
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(folder.join(name))?;
-    if !identified(&mut file, name)? {
-        return Err(io::Error::other("Файл журнала был заменён"));
-    }
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle().cast(),
-            FileDispositionInfo,
-            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
 impl Journal {
     fn append(&mut self, line: &str, time: SystemTime) -> io::Result<()> {
         let now = epoch(time);
         let line = line.replace(['\r', '\n'], " ");
         let entry_size = line.len() as u64 + 1;
-        let existing = entries(&self.folder)?;
+        let mut existing = entries(&self.folder)?;
+        let owned = crate::storage::initialized().then(ownership::owned_logs);
+        let known = |entry: &Entry| {
+            owned
+                .as_ref()
+                .is_none_or(|owned| owned.get(&self.folder.join(&entry.name)) == Some(&entry.id))
+        };
+        existing.retain(|entry| {
+            known(entry)
+                || self
+                    .active
+                    .as_ref()
+                    .is_some_and(|(name, id)| *name == entry.name && *id == entry.id)
+        });
         let file_limit = u64::from(self.policy.file_mib) * MIB;
         let disk_limit = u64::from(self.policy.total_mib) * MIB;
         let max_age = u64::from(self.policy.days) * DAY;
         let active = existing
             .iter()
-            .find(|e| self.active.as_ref() == Some(&e.name))
+            .find(|e| {
+                self.active
+                    .as_ref()
+                    .is_some_and(|(name, id)| *name == e.name && *id == e.id)
+            })
             .filter(|e| now.saturating_sub(e.created) < DAY && e.size + entry_size <= file_limit);
         let new_name = format!(
             "{PREFIX}{now}-{}.log",
@@ -201,9 +187,10 @@ impl Journal {
 
         let mut used = existing.iter().map(|e| e.size).sum::<u64>();
         for entry in &existing {
-            if entry.name != name
+            if known(entry)
+                && entry.name != name
                 && (now.saturating_sub(entry.created) >= max_age || used + new_bytes > disk_limit)
-                && remove_closed(&self.folder, &entry.name).is_ok()
+                && ownership::remove_identified(&self.folder.join(&entry.name), entry.id).is_ok()
             {
                 used -= entry.size;
                 if crate::storage::initialized() {
@@ -215,6 +202,7 @@ impl Journal {
             return Err(io::Error::other("Достигнут общий лимит журналов"));
         }
 
+        let _guards = ownership::pin_directory(&self.folder)?;
         let path = self.folder.join(name);
         let mut options = OpenOptions::new();
         options
@@ -227,11 +215,14 @@ impl Journal {
         let mut file = options.open(&path)?;
         if active.is_none() {
             file.write_all(marker.as_bytes())?;
-        } else if !identified(&mut file, name)? {
+        } else if !identified(&mut file, name)?
+            || active.is_some_and(|previous| ownership::file_id(&file).ok() != Some(previous.id))
+        {
             return Err(io::Error::other("Файл журнала был заменён"));
         }
         writeln!(file, "{line}")?;
-        self.active = Some(name.to_owned());
+        self.active = Some((name.to_owned(), ownership::file_id(&file)?));
+        drop(file);
         if active.is_none() && crate::storage::initialized() {
             let _ = crate::storage::record(&path, "journal");
         }
@@ -287,24 +278,30 @@ pub fn change_folder(target: &Path) -> io::Result<()> {
             let from = state.folder.join(&entry.name);
             let to = target.join(&entry.name);
             crate::storage::copy_new(&from, &to)?;
-            created.push(entry.name);
+            let file = open_log(&to)?;
+            created.push((entry.name, ownership::file_id(&file)?));
         }
         let bytes = serde_json::to_vec(target)?;
         let settings = crate::file("log-folder.json");
         let staged = settings.with_extension(format!("{}.tmp", std::process::id()));
+        let claim = crate::storage::can_claim(&settings);
         fs::write(&staged, bytes)?;
-        fs::rename(&staged, settings)
+        fs::rename(&staged, &settings)?;
+        if claim {
+            let _ = crate::storage::record(&settings, "settings");
+        }
+        Ok(())
     })();
     if let Err(error) = result {
-        for name in created {
-            let _ = remove_closed(target, &name);
+        for (name, id) in created {
+            let _ = ownership::remove_identified(&target.join(name), id);
         }
         return Err(error);
     }
-    for name in created {
+    for (name, _) in created {
         let _ = crate::storage::record(&target.join(name), "journal");
     }
-    let _ = crate::storage::record(&crate::file("log-folder.json"), "settings");
+
     state.folder = target.to_owned();
     state.active = None;
     Ok(())

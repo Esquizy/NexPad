@@ -5,6 +5,7 @@ mod desktop;
 mod display;
 mod focus;
 mod journal;
+mod ownership;
 mod pad;
 mod pad_native;
 mod session;
@@ -154,10 +155,11 @@ impl App {
         if self.cfg == self.saved && self.store.exists() {
             return;
         }
+        let track = storage::can_claim(&self.store);
         match self.cfg.save(&self.store) {
             Ok(()) => {
-                if let Err(error) = storage::record(&self.store, "profiles") {
-                    log(&format!("WARN ownership manifest not saved {error}"));
+                if track && storage::record(&self.store, "profiles").is_err() {
+                    log("WARN ownership manifest not saved");
                 }
                 self.saved = self.cfg.clone();
                 self.save_error = false;
@@ -558,6 +560,10 @@ impl eframe::App for App {
     }
 }
 fn main() -> eframe::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(code) = ownership::maintenance(&args) {
+        std::process::exit(code);
+    }
     let updated = std::env::args_os().any(|a| a == "--updated");
     if updated {
         for _ in 0..120 {
@@ -586,7 +592,10 @@ fn main() -> eframe::Result<()> {
     let store = file("profiles.json");
     let mut cfg = Config::read(&store).unwrap_or_else(|_| {
         if store.exists() {
-            let _ = fs::copy(&store, file("profiles-invalid.json"));
+            let backup = file("profiles-invalid.json");
+            if storage::copy_new(&store, &backup).is_ok() {
+                let _ = storage::record(&backup, "settings");
+            }
             log("WARN invalid preferences preserved")
         }
         let legacy = fs::read_to_string(file("settings")).unwrap_or_default();
@@ -607,7 +616,9 @@ fn main() -> eframe::Result<()> {
             if shell::message(&warning, true) == 6 {
                 cfg.channel = proposed;
             }
-            if let Err(error) = cfg.save(&store) {
+            if let Err(error) = cfg.save(&store).and_then(|_| {
+                storage::record(&store, "profiles").map_err(|error| error.to_string())
+            }) {
                 shell::message(
                     &format!("Не удалось сохранить выбор канала. {error}"),
                     false,

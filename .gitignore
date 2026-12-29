@@ -15,4 +15,5 @@ NexPad.channel
 NexPad.data-root*.json
 log-folder.json
 owned-files.json
+.nexpad-ownership.json
 *.log

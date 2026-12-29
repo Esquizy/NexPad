@@ -271,6 +271,7 @@ fn replace(
         return Err("Проверка SHA-256 не пройдена".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let track_program = crate::storage::can_claim(&exe);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -287,6 +288,7 @@ fn replace(
         let copy = profiles.with_extension(format!("{stamp}.before-downgrade.json"));
         crate::storage::copy_new(&profiles, &copy)
             .map_err(|e| format!("Не удалось сохранить копию профилей. {e}"))?;
+        let _ = crate::storage::record(&copy, "settings");
     }
     fs::rename(&exe, &backup).map_err(|e| e.to_string())?;
     if let Err(err) = fs::rename(&tmp, &exe) {
@@ -297,6 +299,10 @@ fn replace(
         let _ = fs::rename(&exe, &tmp);
         let _ = fs::rename(&backup, &exe);
         return Err(format!("Откат обновления: {e}"));
+    }
+    if track_program {
+        let _ = crate::storage::record(&backup, "settings");
+        let _ = crate::storage::record(&exe, "program");
     }
     Ok(())
 }
