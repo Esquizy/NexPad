@@ -1,14 +1,28 @@
-use crate::{desktop::Icons, log};
+use crate::{
+    desktop::Icons,
+    display::Screen,
+    game_placement::{Placement, Step},
+    log,
+};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     mem::{size_of, zeroed},
     ptr::null_mut,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::{
+        Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+        Gdi::*,
+    },
     System::Threading::*,
-    UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+        Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::*,
+    },
 };
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -56,6 +70,7 @@ fn game(p: &str) -> bool {
 }
 struct Window {
     h: HWND,
+    pid: u32,
     title: String,
     path: String,
 }
@@ -78,7 +93,12 @@ unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> i32 {
         } else {
             String::new()
         };
-        (*(l as *mut Vec<Window>)).push(Window { h, title, path });
+        (*(l as *mut Vec<Window>)).push(Window {
+            h,
+            pid: owner,
+            title,
+            path,
+        });
     }
     1
 }
@@ -145,6 +165,7 @@ impl Worker {
                     }
                     Ok(Action::Watch(r)) => {
                         if let Some(s) = current.as_mut() {
+                            s.stop_game_attempts();
                             s.rules = r;
                             s.corrected = false;
                             s.missing = 0;
@@ -182,12 +203,124 @@ impl Worker {
         let _ = self.0.send(Action::Cancel);
     }
 }
+type WindowKey = (usize, u32);
+
+impl Window {
+    fn key(&self) -> WindowKey {
+        (self.h as usize, self.pid)
+    }
+}
+
+fn window_pid(h: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, &mut pid) };
+    pid
+}
+
+fn still_exists(&(hwnd, pid): &WindowKey) -> bool {
+    pid != 0 && window_pid(hwnd as HWND) == pid
+}
+
+fn restoring() -> bool {
+    crate::shell::RESCUE.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+unsafe fn game_window(w: &Window) -> bool {
+    if !still_exists(&w.key())
+        || IsWindowVisible(w.h) == 0
+        || IsIconic(w.h) != 0
+        || !GetWindow(w.h, GW_OWNER).is_null()
+        || GetWindowLongW(w.h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0
+    {
+        return false;
+    }
+    let mut bounds: RECT = zeroed();
+    if GetWindowRect(w.h, &mut bounds) == 0
+        || bounds.right - bounds.left < 640
+        || bounds.bottom - bounds.top < 360
+    {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(
+        w.h,
+        DWMWA_CLOAKED as u32,
+        (&mut cloaked as *mut u32).cast(),
+        size_of::<u32>() as u32,
+    ) < 0
+        || cloaked == 0
+}
+
+fn target_monitor(screen: &Screen) -> Option<(HMONITOR, RECT)> {
+    let center = POINT {
+        x: screen.x + (screen.w / 2) as i32,
+        y: screen.y + (screen.h / 2) as i32,
+    };
+    unsafe {
+        let handle = MonitorFromPoint(center, MONITOR_DEFAULTTONULL);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if handle.is_null() || GetMonitorInfoW(handle, &mut info) == 0 {
+            return None;
+        }
+        let bounds = info.rcMonitor;
+        // The active DisplayConfig path is selected by display identity. Match
+        // its physical desktop bounds before using the GDI monitor handle.
+        (bounds.left == screen.x
+            && bounds.top == screen.y
+            && bounds.right - bounds.left == screen.w as i32
+            && bounds.bottom - bounds.top == screen.h as i32)
+            .then_some((handle, bounds))
+    }
+}
+
+unsafe fn user_moving(h: HWND) -> bool {
+    let mut info: GUITHREADINFO = zeroed();
+    info.cbSize = size_of::<GUITHREADINFO>() as u32;
+    let thread = GetWindowThreadProcessId(h, null_mut());
+    thread != 0 && GetGUIThreadInfo(thread, &mut info) != 0 && info.hwndMoveSize == h
+}
+
+unsafe fn last_input() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    (GetLastInputInfo(&mut info) != 0).then_some(info.dwTime)
+}
+
+struct LaunchAttempt {
+    placement: Placement,
+    focus: crate::focus::Attempt,
+    placement_done: bool,
+    focus_done: bool,
+    was_foreground: bool,
+    borderless_checked: bool,
+}
+
+impl LaunchAttempt {
+    fn new(now: Instant) -> Self {
+        Self {
+            placement: Placement::new(now),
+            focus: Default::default(),
+            placement_done: false,
+            focus_done: false,
+            was_foreground: false,
+            borderless_checked: false,
+        }
+    }
+
+    fn should_yield(&self, allowed: bool, owns_focus: bool) -> bool {
+        !allowed || (self.was_foreground && !owns_focus)
+    }
+}
+
 struct Session {
     icons: Option<Icons>,
     steam: Option<WINDOWPLACEMENT>,
     was_big: bool,
-    known: HashSet<usize>,
-    attempts: std::collections::HashMap<usize, crate::focus::Attempt>,
+    known: HashSet<WindowKey>,
+    attempts: HashMap<WindowKey, LaunchAttempt>,
     signal: Vec<(u32, u32, u32)>,
     rules: Rules,
     positions: Vec<(usize, u32, WINDOWPLACEMENT)>,
@@ -217,7 +350,7 @@ impl Session {
             known: list
                 .iter()
                 .filter(|w| game(&w.path))
-                .map(|w| w.h as usize)
+                .map(Window::key)
                 .collect(),
             attempts: Default::default(),
             signal: vec![],
@@ -237,6 +370,7 @@ impl Session {
         if self.returning() {
             return;
         }
+        self.stop_game_attempts();
         if self.rules.steam && !self.was_big {
             steam_uri("steam://close/bigpicture")
         }
@@ -292,16 +426,17 @@ impl Session {
             return false;
         }
         self.next = now + Duration::from_millis(450);
-        if self.rules.screens.is_empty()
-            || crate::shell::RESCUE.load(std::sync::atomic::Ordering::Acquire) != 0
-        {
+        if self.rules.screens.is_empty() || restoring() {
+            self.stop_game_attempts();
             return false;
         }
+        let mut active_target = None;
         if let Ok(layout) = crate::display::active() {
             let live = layout.screens();
             let signal = live.iter().map(|s| (s.w, s.h, s.hz)).collect::<Vec<_>>();
             let target = &self.rules.screens[0];
-            if !live.iter().any(|a| a.id == target.id) {
+            let Some(applied) = live.iter().find(|a| a.id == target.id) else {
+                self.stop_game_attempts();
                 if self.rules.recover && self.missing < 8 {
                     self.missing += 1;
                     if self.missing == 3 || self.missing == 5 {
@@ -318,7 +453,8 @@ impl Session {
                     }
                 }
                 return false;
-            }
+            };
+            active_target = Some(applied.clone());
             self.missing = 0;
             if signal != self.signal {
                 log(&format!("INFO display sizes and mHz {signal:?}"));
@@ -337,82 +473,194 @@ impl Session {
         if !self.rules.focus && !self.rules.borderless {
             return false;
         }
-        let list = windows();
-        self.known
-            .retain(|h| list.iter().any(|w| w.h as usize == *h));
-        self.attempts
-            .retain(|id, _| !self.known.contains(id) && list.iter().any(|w| w.h as usize == *id));
-        for w in list.iter().filter(|w| game(&w.path)) {
-            let id = w.h as usize;
-            if self.known.contains(&id) {
+        let Some(screen) = active_target else {
+            return false;
+        };
+        let dpi =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if let Some((monitor, bounds)) = target_monitor(&screen) {
+            self.poll_games(now, monitor, bounds);
+        } else {
+            self.stop_game_attempts();
+        }
+        if !dpi.is_null() {
+            unsafe { SetThreadDpiAwarenessContext(dpi) };
+        }
+        false
+    }
+
+    fn stop_game_attempts(&mut self) {
+        if self
+            .attempts
+            .values()
+            .any(|attempt| !attempt.placement_done)
+        {
+            log("INFO game placement stopped");
+        }
+        self.known.extend(self.attempts.drain().map(|(key, _)| key));
+    }
+
+    fn poll_games(&mut self, now: Instant, target: HMONITOR, bounds: RECT) {
+        self.known.retain(still_exists);
+        self.attempts.retain(|key, _| still_exists(key));
+        if crate::OVERLAY.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+
+        for w in windows().iter().filter(|w| game(&w.path)) {
+            let key = w.key();
+            if self.known.contains(&key) {
                 continue;
             }
             unsafe {
-                let mut r: RECT = zeroed();
-                if GetWindowRect(w.h, &mut r) == 0
-                    || r.right - r.left < 640
-                    || r.bottom - r.top < 360
-                    || IsIconic(w.h) != 0
-                {
+                if !game_window(w) {
+                    if IsIconic(w.h) != 0 && self.attempts.remove(&key).is_some() {
+                        self.known.insert(key);
+                        log("INFO game placement stopped");
+                    }
                     continue;
                 }
-                let width = GetSystemMetrics(SM_CXSCREEN);
-                let height = GetSystemMetrics(SM_CYSCREEN);
-                if r.left >= width || r.top >= height || r.right <= 0 || r.bottom <= 0 {
-                    let moved = SetWindowPos(
-                        w.h,
-                        null_mut(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE,
-                    );
-                    log(if moved != 0 {
-                        "INFO game reposition requested"
-                    } else {
-                        "WARN game reposition denied"
-                    });
+                let foreground = GetForegroundWindow();
+                let owns_focus = foreground == w.h;
+                let foreground_path = if owns_focus {
+                    String::new()
+                } else {
+                    path(foreground)
+                };
+                let steam_active = steam(&foreground_path);
+                let allowed = owns_focus
+                    || foreground.is_null()
+                    || steam_active
+                    || window_pid(foreground) == std::process::id()
+                    || foreground_path.ends_with(r"\explorer.exe");
+                let launch = self
+                    .attempts
+                    .entry(key)
+                    .or_insert_with(|| LaunchAttempt::new(now));
+                let moving = user_moving(w.h);
+                if launch.should_yield(allowed, owns_focus) || (launch.placement_done && moving) {
+                    self.known.insert(key);
+                    self.attempts.remove(&key);
+                    log("INFO game placement stopped");
+                    continue;
                 }
-                let fg = GetForegroundWindow();
-                if self.rules.borderless && !self.attempts.contains_key(&id) {
-                    fit_window(w.h, width, height);
+                launch.was_foreground |= owns_focus;
+
+                if restoring() || GetForegroundWindow() != foreground || !still_exists(&key) {
+                    return;
+                }
+                if !launch.placement_done {
+                    let monitor = MonitorFromWindow(w.h, MONITOR_DEFAULTTONULL);
+                    let step = launch.placement.poll(
+                        now,
+                        monitor as usize,
+                        target as usize,
+                        last_input(),
+                        moving,
+                    );
+                    if step == Step::Cancelled {
+                        self.known.insert(key);
+                        self.attempts.remove(&key);
+                        log("INFO game placement stopped");
+                        continue;
+                    }
+                    let fitted = if self.rules.borderless
+                        && !launch.borderless_checked
+                        && matches!(step, Step::Wait | Step::Move(_))
+                    {
+                        launch.borderless_checked = true;
+                        fit_window(w.h, &bounds)
+                    } else {
+                        false
+                    };
+                    match step {
+                        Step::Move(attempt) => {
+                            let queued = fitted
+                                || SetWindowPos(
+                                    w.h,
+                                    null_mut(),
+                                    bounds.left,
+                                    bounds.top,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE,
+                                ) != 0;
+                            log(&format!(
+                                "INFO game placement request attempt={attempt} queued={queued}"
+                            ));
+                        }
+                        Step::Verified => {
+                            launch.placement_done = true;
+                            log("INFO game placement verified");
+                        }
+                        Step::TimedOut => {
+                            launch.placement_done = true;
+                            log("WARN game placement unconfirmed");
+                        }
+                        Step::Wait | Step::Cancelled => {}
+                    }
                 }
                 if !self.rules.focus {
-                    self.known.insert(id);
-                    continue;
+                    launch.focus_done = true;
+                } else if !launch.focus_done {
+                    launch.focus_done = launch.focus.poll(w.h, foreground, steam_active);
+                    // The focus fallback may have moved focus from Steam to the game.
+                    launch.was_foreground |= GetForegroundWindow() == w.h;
                 }
-                if fg == w.h {
-                    log("INFO game already foreground");
-                    self.known.insert(id);
-                    continue;
-                }
-                let foreground = path(fg);
-                if crate::OVERLAY.load(std::sync::atomic::Ordering::Relaxed) {
-                    continue;
-                }
-                if !(fg.is_null()
-                    || steam(&foreground)
-                    || foreground.ends_with(r"\explorer.exe")
-                    || foreground.ends_with(r"\nexpad.exe")
-                    || foreground.ends_with(r"\nexpad-dev.exe"))
-                {
-                    self.known.insert(id);
-                    continue;
-                }
-                let attempt = self.attempts.entry(id).or_insert_with(|| {
-                    log("INFO Steam game detected");
-                    Default::default()
-                });
-                if attempt.poll(w.h, fg, steam(&foreground)) {
-                    self.known.insert(id);
+                if launch.placement_done && launch.focus_done {
+                    self.known.insert(key);
+                    self.attempts.remove(&key);
                 }
                 break;
             }
         }
-        false
     }
 }
+
+#[test]
+fn game_launch_yields_after_user_changes_foreground() {
+    let now = Instant::now();
+    let mut launch = LaunchAttempt::new(now);
+    assert!(!launch.should_yield(true, false));
+    assert!(launch.should_yield(false, false));
+    launch.was_foreground = true;
+    assert!(!launch.should_yield(true, true));
+    assert!(launch.should_yield(true, false));
+}
+
+#[test]
+fn returning_to_pc_stops_pending_game_placement() {
+    let now = Instant::now();
+    let key = (12, 34);
+    let mut session = Session {
+        icons: None,
+        steam: None,
+        was_big: false,
+        known: HashSet::new(),
+        attempts: HashMap::from([(key, LaunchAttempt::new(now))]),
+        signal: Vec::new(),
+        rules: Rules::default(),
+        positions: Vec::new(),
+        missing: 0,
+        corrected: false,
+        next: now,
+        returning: None,
+        pass: 0,
+    };
+    session.restore();
+    assert!(session.returning());
+    assert!(session.attempts.is_empty());
+    assert!(session.known.contains(&key));
+}
+
+#[test]
+fn closed_game_handle_is_no_longer_tracked() {
+    // A vanished HWND no longer has the recorded process owner.
+    let mut known = HashSet::from([(0, std::process::id())]);
+    known.retain(still_exists);
+    assert!(known.is_empty());
+}
+
 #[test]
 fn game_paths() {
     assert!(game(r"d:\games\steamapps\common\sample\bin\game.exe"));
@@ -508,24 +756,25 @@ fn restore_positions(list: &[Position]) {
         }
     }
 }
-unsafe fn fit_window(h: HWND, w: i32, height: i32) {
+unsafe fn fit_window(h: HWND, bounds: &RECT) -> bool {
     let style = GetWindowLongW(h, GWL_STYLE) as u32;
     if style & WS_CAPTION != WS_CAPTION {
-        return;
+        return false;
     }
     SetWindowLongW(
         h,
         GWL_STYLE,
         ((style & !WS_OVERLAPPEDWINDOW) | WS_POPUP) as i32,
     );
-    SetWindowPos(
+    let queued = SetWindowPos(
         h,
         null_mut(),
-        0,
-        0,
-        w,
-        height,
+        bounds.left,
+        bounds.top,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
         SWP_ASYNCWINDOWPOS | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
-    );
-    log("INFO borderless window requested")
+    ) != 0;
+    log("INFO borderless window requested");
+    queued
 }

@@ -4,6 +4,7 @@ mod config;
 mod desktop;
 mod display;
 mod focus;
+mod game_placement;
 mod journal;
 mod ownership;
 mod pad;
