@@ -135,10 +135,12 @@ impl App {
                 .min(690.)
                 .min(h * 0.92 / (zoom * native)),
         );
-        let pos = pos2(
-            (w / (native * z) - size.x * zoom / z) * 0.97,
-            (h / (native * z) - size.y * zoom / z) * 0.5,
+        let (left, top) = shell::menu_origin(
+            shell::primary_work_area(),
+            size.x * zoom * native,
+            size.y * zoom * native,
         );
+        let pos = pos2(left / (native * z), top / (native * z));
         for cmd in [
             V::Visible(true),
             V::Minimized(false),

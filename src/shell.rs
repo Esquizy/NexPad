@@ -584,6 +584,40 @@ pub fn size() -> (f32, f32) {
     }
 }
 
+// The menu always follows the primary (active) screen, not the launcher monitor.
+// Use physical work-area bounds so taskbar offsets and negative origins are
+// respected. The native placement pass corrects the actual size after DPI changes.
+pub fn primary_work_area() -> RECT {
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of_val(&info) as _;
+        if !monitor.is_null()
+            && GetMonitorInfoW(monitor, &mut info) != 0
+            && info.rcWork.right > info.rcWork.left
+            && info.rcWork.bottom > info.rcWork.top
+        {
+            return info.rcWork;
+        }
+    }
+    let (w, h) = size();
+    RECT {
+        left: 0,
+        top: 0,
+        right: w as i32,
+        bottom: h as i32,
+    }
+}
+
+pub fn menu_origin(area: RECT, width: f32, height: f32) -> (f32, f32) {
+    // When the menu is larger than the usable area, keep its top left visible.
+    (
+        area.left as f32 + ((area.right - area.left) as f32 - width).max(0.) * 0.5,
+        area.top as f32 + ((area.bottom - area.top) as f32 - height).max(0.) * 0.5,
+    )
+}
+
 // Called only on an explicit shortcut request. Make a covered, iconified or
 // tray window drawable before waiting for eframe to consume the menu event.
 pub fn wake_menu() {
@@ -620,13 +654,16 @@ pub fn place_menu() {
             return;
         }
         let (w, hgt) = size();
-        let left = ((w - (rect.right - rect.left) as f32) * 0.97).max(0.) as i32;
-        let top = ((hgt as i32 - (rect.bottom - rect.top)) / 2).max(0);
+        let (left, top) = menu_origin(
+            primary_work_area(),
+            (rect.right - rect.left) as f32,
+            (rect.bottom - rect.top) as f32,
+        );
         let ok = SetWindowPos(
             h,
             HWND_TOPMOST,
-            left,
-            top,
+            left.round() as i32,
+            top.round() as i32,
             0,
             0,
             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSIZE,
@@ -640,4 +677,36 @@ pub fn place_menu() {
             hgt
         ));
     }
+}
+
+#[test]
+fn quick_menu_is_centered_in_primary_work_area() {
+    let area = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    assert_eq!(menu_origin(area, 540., 635.), (690., 202.5));
+
+    let tv = RECT {
+        left: 0,
+        top: 0,
+        right: 3840,
+        bottom: 2120,
+    };
+    // 150% DPI, actual outer size after the DPI change.
+    assert_eq!(menu_origin(tv, 810., 952.5), (1515., 583.75));
+}
+
+#[test]
+fn quick_menu_respects_offset_bounds_and_keeps_oversized_origin_visible() {
+    let work = RECT {
+        left: -1920,
+        top: -60,
+        right: -40,
+        bottom: 1020,
+    };
+    assert_eq!(menu_origin(work, 540., 635.), (-1250., 162.5));
+    assert_eq!(menu_origin(work, 3000., 1200.), (-1920., -60.));
 }
