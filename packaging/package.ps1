@@ -12,6 +12,26 @@ param(
     [string] $KnownIssues
 )
 
+function Write-WizardImage([string] $OutputPath) {
+    Add-Type -AssemblyName System.Drawing.Common
+    $portrait = [Drawing.Image]::FromFile((Join-Path $PSScriptRoot '..\docs\team\nika.jpg'))
+    $bitmap = [Drawing.Bitmap]::new(164, 314)
+    $canvas = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $canvas.Clear([Drawing.Color]::FromArgb(20, 31, 35))
+        $canvas.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $height = [int](148 * $portrait.Height / $portrait.Width)
+        $canvas.DrawImage($portrait, 8, [int]((314 - $height) / 2), 148, $height)
+        $accent = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(164, 222, 214))
+        try { $canvas.FillRectangle($accent, 8, 262, 148, 4) } finally { $accent.Dispose() }
+        $bitmap.Save($OutputPath, [Drawing.Imaging.ImageFormat]::Bmp)
+    } finally {
+        $canvas.Dispose()
+        $bitmap.Dispose()
+        $portrait.Dispose()
+    }
+}
+
 $ErrorActionPreference = 'Stop'
 $channels = @{
     test = @{ Branch = 'test'; Identity = 'NexPad.Experimental'; Label = 'Экспериментальная' }
@@ -38,7 +58,7 @@ $destination = New-Item -ItemType Directory -Path $OutputDirectory
 $updater = Join-Path $destination.FullName 'NexPad.exe'
 Copy-Item -LiteralPath $payload.FullName -Destination $updater
 $zipName = 'NexPad-Portable.zip'
-$portableName = 'NexPad_Portable.exe'
+$portableName = 'NexPad_Portable_Launcher.exe'
 $portable = Join-Path $destination.FullName $portableName
 Copy-Item -LiteralPath $updater -Destination $portable
 $zipInputs = @($portable)
@@ -53,7 +73,7 @@ if ($TesterPreset) {
     @"
 NexPad $Version — предложение канала: $presetLabel
 
-Распакуйте в отдельную пустую папку. Запустите NexPad_Portable.exe.
+Распакуйте в отдельную пустую папку. Запустите NexPad_Portable_Launcher.exe.
 На первом запуске прочитайте «Что нового?» и предупреждение.
 Канал меняется только после явного подтверждения.
 
@@ -71,8 +91,14 @@ Compress-Archive -LiteralPath $zipInputs -DestinationPath (Join-Path $destinatio
 
 $assetNames = @('NexPad.exe', $portableName, $zipName)
 if (-not $PortableOnly) {
-    & $Iscc "/DIdentity=$($identity.Identity)" "/DChannelLabel=$($identity.Label)" "/DVersion=$Version" "/DPayload=$($destination.FullName)" "/O$($destination.FullName)" (Join-Path $PSScriptRoot 'NexPad.iss')
-    if ($LASTEXITCODE -ne 0) { throw "ISCC завершился с кодом $LASTEXITCODE." }
+    $wizardImage = Join-Path $destination.FullName 'wizard-portrait.bmp'
+    try {
+        Write-WizardImage $wizardImage
+        & $Iscc "/DIdentity=$($identity.Identity)" "/DChannelLabel=$($identity.Label)" "/DVersion=$Version" "/DPayload=$($destination.FullName)" "/DWizardPortrait=$wizardImage" "/O$($destination.FullName)" (Join-Path $PSScriptRoot 'NexPad.iss')
+        if ($LASTEXITCODE -ne 0) { throw "ISCC завершился с кодом $LASTEXITCODE." }
+    } finally {
+        if (Test-Path -LiteralPath $wizardImage) { Remove-Item -LiteralPath $wizardImage }
+    }
     $assetNames += 'NexPad_Setup.exe'
 }
 

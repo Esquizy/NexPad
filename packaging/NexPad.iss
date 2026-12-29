@@ -11,6 +11,14 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputBaseFilename=NexPad_Setup
+#if VER >= EncodeVer(6,6,0)
+WizardStyle=modern dark
+#else
+WizardStyle=modern
+#endif
+DisableWelcomePage=no
+WizardImageFile={#WizardPortrait}
+InfoBeforeFile=Setup-Info.ru.txt
 CloseApplications=no
 ; Earlier Setup versions recorded paths for unconditional deletion.
 UninstallLogMode=overwrite

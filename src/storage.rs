@@ -288,7 +288,7 @@ pub fn initialize() -> io::Result<bool> {
                                 continue;
                             };
                             let folder = folder.join("NexPad");
-                            let target = folder.join("NexPad_Portable.exe");
+                            let target = folder.join("NexPad_Portable_Launcher.exe");
                             let relocate = || {
                                 prepare(&folder)?;
                                 copy_new(&exe, &target)?;

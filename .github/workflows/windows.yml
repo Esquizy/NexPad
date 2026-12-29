@@ -12,13 +12,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked
+        if: github.ref != 'refs/heads/test'
       - run: cargo build --release --locked
         if: github.ref != 'refs/heads/test'
-      - name: Build Experimental v0
+      - name: Check and build Experimental v0
         if: github.ref == 'refs/heads/test'
         shell: pwsh
         run: |
           $env:GITHUB_RUN_NUMBER = '0'
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { throw 'Formatting check failed' }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Experimental tests failed' }
           cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { throw 'Experimental build failed' }
       - run: Copy-Item target/release/nexpad.exe NexPad.exe
@@ -55,6 +60,15 @@ jobs:
           $package = Resolve-Path -LiteralPath 'target/packages-test'
           $manifest = Get-Content -LiteralPath (Join-Path $package 'manifest-test.json') -Raw | ConvertFrom-Json
           if ($manifest.channel -ne 'test' -or $manifest.commit -ne $env:GITHUB_SHA) { throw 'Manifest provenance mismatch' }
+          $expected = @('NexPad.exe', 'NexPad_Portable_Launcher.exe', 'NexPad-Portable.zip', 'NexPad_Setup.exe')
+          if (Compare-Object $expected @($manifest.assets.name)) { throw 'Unexpected manifest assets' }
+          $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $package 'NexPad-Portable.zip'))
+          try {
+            if ($archive.Entries.Count -ne 1 -or $archive.Entries[0].FullName -cne 'NexPad_Portable_Launcher.exe') { throw 'Unexpected Portable ZIP contents' }
+            $entry = $archive.Entries[0].Open()
+            try { $zipHash = (Get-FileHash -InputStream $entry).Hash } finally { $entry.Dispose() }
+            if ($zipHash -ine (Get-FileHash -LiteralPath (Join-Path $package 'NexPad_Portable_Launcher.exe')).Hash) { throw 'Portable ZIP payload mismatch' }
+          } finally { $archive.Dispose() }
           foreach ($asset in $manifest.assets) {
             $file = Get-Item -LiteralPath (Join-Path $package $asset.name)
             if ($file.Length -ne $asset.bytes -or (Get-FileHash -LiteralPath $file.FullName).Hash -ine $asset.sha256) { throw "Invalid asset: $($asset.name)" }
@@ -69,8 +83,11 @@ jobs:
           $result = Start-Process -FilePath $setup -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
           if ($result.ExitCode -ne 0) { throw "Setup failed: $($result.ExitCode)" }
           $payload = Join-Path $install 'NexPad.exe'
-          $portable = Join-Path $package 'NexPad_Portable.exe'
+          $portable = Join-Path $package 'NexPad_Portable_Launcher.exe'
           if ((Get-FileHash -LiteralPath $payload).Hash -ne (Get-FileHash -LiteralPath $portable).Hash) { throw 'Different installed and Portable EXEs' }
+          $maintenance = Join-Path $install 'NexPad.maintenance'
+          if ((Get-FileHash -LiteralPath $maintenance).Hash -ne (Get-FileHash -LiteralPath $portable).Hash) { throw 'Maintenance worker differs from Portable' }
+          if (-not (Test-Path -LiteralPath (Join-Path $install '.nexpad-ownership.json') -PathType Leaf)) { throw 'Ownership index was not registered' }
           $data = Join-Path $install 'data\logs'
           if (-not (Test-Path -LiteralPath $data -PathType Container)) { throw 'Setup did not create its data directories' }
           $sentinel = Join-Path $data 'keep.txt'
@@ -78,14 +95,14 @@ jobs:
           $uninstaller = @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File)
           if ($uninstaller.Count -ne 1) { throw 'Unexpected uninstaller count' }
           $result = Start-Process -FilePath $uninstaller[0].FullName -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru -WindowStyle Hidden
-          if ($result.ExitCode -ne 0 -or (Test-Path -LiteralPath $payload) -or -not (Test-Path -LiteralPath $sentinel)) { throw 'Standard uninstall failed or removed fixture data' }
+          if ($result.ExitCode -ne 0 -or (Test-Path -LiteralPath $payload) -or (Test-Path -LiteralPath $maintenance) -or -not (Test-Path -LiteralPath $sentinel)) { throw 'Standard uninstall failed or removed fixture data' }
       - name: Upload Experimental packages
         if: github.event_name == 'push' && github.ref == 'refs/heads/test'
         uses: actions/upload-artifact@v4
         with:
           name: NexPad-Experimental-${{ github.sha }}
           path: |
-            target/packages-test/NexPad_Portable.exe
+            target/packages-test/NexPad_Portable_Launcher.exe
             target/packages-test/NexPad_Setup.exe
             target/packages-test/NexPad.exe
             target/packages-test/NexPad-Portable.zip
