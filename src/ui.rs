@@ -454,7 +454,7 @@ impl App {
                     u.image((self.icon.id(), vec2(34., 34.)));
                     u.label(RichText::new("NexPad").size(21.).strong());
                     if !small {
-                        muted(u, format!("v{VERSION}"))
+                        muted(u, format!("v{}", updates::installed_version()))
                     }
                     let space = u.available_width() - if small { 122. } else { 210. };
                     let (_, drag) =
