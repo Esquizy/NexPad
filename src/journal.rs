@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -51,6 +51,7 @@ struct Journal {
     policy: Policy,
     active: Option<(String, FileId)>,
     write_failed: bool,
+    session: String,
 }
 
 static JOURNAL: Mutex<Option<Journal>> = Mutex::new(None);
@@ -176,8 +177,7 @@ impl Journal {
                     .is_some_and(|(name, id)| *name == entry.name && *id == entry.id)
         });
         let file_limit = u64::from(self.policy.file_mib) * MIB;
-        let disk_limit = u64::from(self.policy.total_mib) * MIB;
-        let max_age = u64::from(self.policy.days) * DAY;
+
         let active = existing
             .iter()
             .find(|e| {
@@ -193,7 +193,13 @@ impl Journal {
                 .as_nanos()
         );
         let name = active.map_or(new_name.as_str(), |e| e.name.as_str());
-        let marker = signature(name);
+        let marker = format!(
+            "{}session={} version=v{} channel={:?} started_unix={now}\n",
+            signature(name),
+            self.session,
+            crate::updates::installed_version(),
+            crate::updates::Channel::installed()
+        );
         let new_bytes = if active.is_none() {
             entry_size + marker.len() as u64
         } else {
@@ -201,23 +207,6 @@ impl Journal {
         };
         if new_bytes > file_limit {
             return Err(io::Error::other("Запись журнала слишком велика"));
-        }
-
-        let mut used = existing.iter().map(|e| e.size).sum::<u64>();
-        for entry in &existing {
-            if known(entry)
-                && entry.name != name
-                && (now.saturating_sub(entry.created) >= max_age || used + new_bytes > disk_limit)
-                && ownership::remove_identified(&self.folder.join(&entry.name), entry.id).is_ok()
-            {
-                used -= entry.size;
-                if crate::storage::initialized() {
-                    crate::storage::forget(&self.folder.join(&entry.name));
-                }
-            }
-        }
-        if used + new_bytes > disk_limit {
-            return Err(io::Error::other("Достигнут общий лимит журналов"));
         }
 
         let _guards = ownership::pin_directory(&self.folder)?;
@@ -338,6 +327,14 @@ fn change_folder_to(
         for entry in inventory {
             let from = state.folder.join(&entry.name);
             let to = target.join(&entry.name);
+            if to.exists() {
+                let mut existing = open_log(&to)?;
+                if ownership::file_id(&existing).is_ok() && identified(&mut existing, &entry.name)?
+                {
+                    // History reads the longest copy of this segment across owned folders.
+                    continue;
+                }
+            }
             crate::storage::copy_new(&from, &to)?;
             let file = open_log(&to)?;
             created.push((entry.name, ownership::file_id(&file)?));
@@ -371,7 +368,28 @@ fn change_folder_to(
     Ok(FolderChange::Complete)
 }
 
+fn local_event(msg: &str) -> &str {
+    let lower = msg.to_ascii_lowercase();
+    if msg.contains(['\\', '/', '@', '\r', '\n'])
+        || [
+            "token=",
+            "bearer ",
+            "authorization:",
+            "password=",
+            "secret=",
+            "deviceid=",
+        ]
+        .iter()
+        .any(|entry| lower.contains(entry))
+    {
+        "WARN diagnostic details hidden"
+    } else {
+        msg
+    }
+}
+
 pub fn log(msg: &str) {
+    let msg = local_event(msg);
     let Ok(mut guard) = JOURNAL.try_lock() else {
         return;
     };
@@ -397,6 +415,7 @@ pub fn init(policy: Policy) {
         policy: policy.bounded(),
         active: None,
         write_failed: false,
+        session: ownership::new_id().unwrap_or_else(|_| epoch(SystemTime::now()).to_string()),
     });
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
@@ -412,7 +431,10 @@ pub fn init(policy: Policy) {
         }
         original(p);
     }));
-    log(&format!("INFO startup v{}", env!("CARGO_PKG_VERSION")));
+    log(&format!(
+        "INFO startup v{}",
+        crate::updates::installed_version()
+    ));
 }
 
 #[test]
@@ -428,6 +450,7 @@ fn unavailable_log_folder_recovers_at_the_same_path() {
         policy: Policy::default(),
         active: None,
         write_failed: false,
+        session: ownership::new_id().unwrap_or_else(|_| epoch(SystemTime::now()).to_string()),
     };
 
     assert!(journal.write("missing", SystemTime::now()).is_err());
@@ -462,6 +485,7 @@ fn unsuitable_log_path_requires_consent_before_changing_location() {
         policy: Policy::default(),
         active: None,
         write_failed: false,
+        session: ownership::new_id().unwrap_or_else(|_| epoch(SystemTime::now()).to_string()),
     };
 
     assert!(journal.write("blocked", SystemTime::now()).is_err());
@@ -512,6 +536,7 @@ fn rotates_owned_logs_and_preserves_foreign_files() {
         },
         active: None,
         write_failed: false,
+        session: ownership::new_id().unwrap_or_else(|_| epoch(SystemTime::now()).to_string()),
     };
     journal.append(&"x".repeat(900_000), now).unwrap();
     journal
@@ -524,10 +549,12 @@ fn rotates_owned_logs_and_preserves_foreign_files() {
         .append("ok\nnext", now + std::time::Duration::from_secs(DAY + 2))
         .unwrap();
     let owned = entries(&root).unwrap();
-    assert_eq!(owned.len(), 1);
-    assert!(fs::read_to_string(root.join(&owned[0].name))
-        .unwrap()
-        .ends_with("ok next\n"));
+    assert_eq!(owned.len(), 3);
+    assert!(owned
+        .iter()
+        .any(|entry| fs::read_to_string(root.join(&entry.name))
+            .unwrap()
+            .ends_with("ok next\n")));
     assert_eq!(fs::read_to_string(foreign).unwrap(), "Чужой файл");
     fs::remove_dir_all(root).unwrap();
 }
@@ -539,6 +566,8 @@ const SHAREABLE_EVENTS: &[&str] = &[
     "WARN emergency single monitor",
     "INFO requested configured refresh again",
     "INFO game foreground verified",
+    "INFO game placement detected",
+    "INFO game placement request",
     "INFO game placement verified",
     "INFO game placement stopped",
     "WARN game placement unconfirmed",
@@ -561,8 +590,175 @@ fn shareable_event(line: &str) -> &'static str {
     SHAREABLE_EVENTS
         .iter()
         .copied()
-        .find(|known| *known == event)
+        .find(|known| {
+            *known == event
+                || (known.contains(" game placement ")
+                    && event
+                        .strip_prefix(known)
+                        .is_some_and(|tail| tail.starts_with(" exe=")))
+        })
         .unwrap_or("Подробности события скрыты")
+}
+
+const HISTORY_PAGE: u64 = 128 * 1024;
+
+#[derive(Clone)]
+pub struct HistoryPart {
+    path: PathBuf,
+    id: FileId,
+    name: String,
+    created: u64,
+    pub size: u64,
+    legacy: bool,
+}
+
+impl HistoryPart {
+    pub fn label(&self) -> &str {
+        &self.name
+    }
+    pub fn can_remove(&self) -> bool {
+        !self.legacy && ownership::owned_logs().get(&self.path) == Some(&self.id)
+    }
+    pub fn page_count(&self) -> u64 {
+        self.size.div_ceil(HISTORY_PAGE).max(1)
+    }
+    pub fn read_page(&self, page: u64) -> io::Result<String> {
+        let _dir = ownership::pin_directory(self.path.parent().unwrap())?;
+        let mut file = open_log(&self.path)?;
+        if ownership::file_id(&file)? != self.id {
+            return Err(io::Error::other("Файл журнала изменился. Обновите список."));
+        }
+        let offset = page.saturating_mul(HISTORY_PAGE);
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        let mut bytes = Vec::new();
+        file.take(HISTORY_PAGE).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+    pub fn remove(&self) -> io::Result<()> {
+        let guard = JOURNAL
+            .lock()
+            .map_err(|_| io::Error::other("Журнал занят"))?;
+        if !self.can_remove()
+            || guard
+                .as_ref()
+                .and_then(|state| state.active.as_ref())
+                .is_some_and(|(_, id)| *id == self.id)
+        {
+            return Err(io::Error::other(
+                "Текущий или устаревший файл журнала защищён",
+            ));
+        }
+        ownership::remove_identified(&self.path, self.id)?;
+        crate::storage::forget(&self.path);
+        Ok(())
+    }
+}
+
+fn history_inventory(folders: &[PathBuf]) -> Vec<HistoryPart> {
+    let mut parts: Vec<HistoryPart> = Vec::new();
+    let mut segments: std::collections::BTreeMap<String, HistoryPart> =
+        std::collections::BTreeMap::new();
+    for dir in folders {
+        if let Ok(inventory) = entries(dir) {
+            for item in inventory {
+                if segments
+                    .get(&item.name)
+                    .is_none_or(|part| part.size < item.size)
+                {
+                    segments.insert(
+                        item.name.clone(),
+                        HistoryPart {
+                            path: dir.join(&item.name),
+                            id: item.id,
+                            name: item.name,
+                            created: item.created,
+                            size: item.size,
+                            legacy: false,
+                        },
+                    );
+                }
+            }
+        }
+        if let Ok(_parents) = ownership::pin_directory(dir) {
+            let path = dir.join("NexPad.log");
+            let legacy = (|| {
+                let file = open_log(&path)?;
+                let id = ownership::file_id(&file)?;
+                let meta = file.metadata()?;
+                Ok::<_, io::Error>((id, meta))
+            })();
+            if let Ok((id, meta)) = legacy {
+                if !parts.iter().any(|entry| entry.id == id) {
+                    parts.push(HistoryPart {
+                        path,
+                        id,
+                        name: "NexPad.log".into(),
+                        created: meta.modified().map(epoch).unwrap_or_default(),
+                        size: meta.len(),
+                        legacy: true,
+                    });
+                }
+            }
+        }
+    }
+    parts.extend(segments.into_values());
+    parts.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.name.cmp(&a.name)));
+    parts
+}
+
+fn history_folders(active: &Path) -> Vec<PathBuf> {
+    let mut folders = vec![
+        active.to_owned(),
+        crate::file("logs"),
+        crate::storage::data().to_owned(),
+    ];
+    if let Ok(root) = crate::storage::program_root() {
+        folders.push(root);
+    }
+    folders.extend(
+        ownership::owned_logs()
+            .keys()
+            .filter_map(|path| path.parent().map(Path::to_owned)),
+    );
+    folders
+}
+
+pub struct History {
+    pub parts: Vec<HistoryPart>,
+    pub free_bytes: Option<u64>,
+    pub warning_mib: u32,
+}
+
+pub fn history() -> io::Result<History> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let guard = JOURNAL
+        .lock()
+        .map_err(|_| io::Error::other("Журнал занят"))?;
+    let state = guard
+        .as_ref()
+        .ok_or_else(|| io::Error::other("Журнал недоступен"))?;
+    let wide: Vec<_> = state.folder.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    let free_bytes = (unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } != 0)
+        .then_some(free);
+    let warning_mib = state.policy.total_mib;
+    let folder = state.folder.clone();
+    drop(guard);
+    Ok(History {
+        parts: history_inventory(&history_folders(&folder)),
+        free_bytes,
+        warning_mib,
+    })
 }
 
 pub fn shareable_latest() -> io::Result<String> {
@@ -572,16 +768,24 @@ pub fn shareable_latest() -> io::Result<String> {
     let state = guard
         .as_ref()
         .ok_or_else(|| io::Error::other("Журнал недоступен"))?;
-    let inventory = entries(&state.folder)?;
+    let folder = state.folder.clone();
+    drop(guard);
+    let inventory = history_inventory(&history_folders(&folder));
     let mut remaining = MAX_EXPORT / 4;
     let mut fragments = Vec::new();
-    for entry in inventory.iter().rev() {
+    for entry in inventory {
         if remaining == 0 {
             break;
         }
-        let mut file = open_log(&state.folder.join(&entry.name))?;
-        if !identified(&mut file, &entry.name)? {
+        let _parents = ownership::pin_directory(entry.path.parent().unwrap())?;
+        let mut file = open_log(&entry.path)?;
+        if ownership::file_id(&file)? != entry.id
+            || (!entry.legacy && !identified(&mut file, &entry.name)?)
+        {
             continue;
+        }
+        if entry.size > remaining {
+            file.seek(SeekFrom::Start(entry.size - remaining))?;
         }
         let mut bytes = Vec::new();
         file.take(remaining).read_to_end(&mut bytes)?;
@@ -607,7 +811,39 @@ pub fn shareable_latest() -> io::Result<String> {
 }
 
 #[test]
+fn history_keeps_legacy_and_uses_the_longest_copied_segment() {
+    let root = std::env::temp_dir().join(ownership::new_id().unwrap());
+    let first = root.join("first");
+    let second = root.join("second");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let name = "NexPad-journal-123-456.log";
+    fs::write(first.join(name), signature(name) + "old").unwrap();
+    fs::write(second.join(name), signature(name) + "old and new").unwrap();
+    fs::write(first.join("NexPad.log"), "legacy").unwrap();
+    let history = history_inventory(&[first.clone(), second.clone(), first]);
+    assert_eq!(history.len(), 2);
+    let segment = history.iter().find(|part| part.label() == name).unwrap();
+    assert!(segment.read_page(0).unwrap().ends_with("old and new"));
+    assert!(history
+        .iter()
+        .any(|part| part.legacy && part.read_page(0).unwrap() == "legacy"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn shared_log_omits_non_allowlisted_text() {
+    for msg in [
+        r"INFO C:\Users\Private\game.exe",
+        "WARN token=mock",
+        "ERROR bearer mock",
+    ] {
+        assert_eq!(local_event(msg), "WARN diagnostic details hidden");
+    }
+    assert_eq!(
+        shareable_event("timestamp [42] INFO game placement request exe=HogwartsLegacy.exe target=1 actual=2 reason=wrong-screen attempt=2 queued=true"),
+        "INFO game placement request"
+    );
     assert_eq!(
         shareable_event("timestamp [42] INFO display profile applied"),
         "INFO display profile applied"

@@ -289,7 +289,73 @@ unsafe fn last_input() -> Option<u32> {
     (GetLastInputInfo(&mut info) != 0).then_some(info.dwTime)
 }
 
+#[test]
+fn game_diagnostics_accept_only_bounded_executable_basename() {
+    assert_eq!(
+        diagnostic_exe(r"C:\Users\Private\Games\HogwartsLegacy.exe"),
+        "HogwartsLegacy.exe"
+    );
+    for name in [
+        "game.exe --token",
+        "bad\nname.exe",
+        "game.exe:stream",
+        "private.txt",
+    ] {
+        assert_eq!(diagnostic_exe(name), "unknown");
+    }
+    assert_eq!(
+        diagnostic_exe(&format!("{}.exe", "a".repeat(100))),
+        "unknown"
+    );
+}
+
+fn diagnostic_exe(path: &str) -> &str {
+    path.rsplit(['\\', '/'])
+        .next()
+        .filter(|name| {
+            name.len() <= 96
+                && name.to_ascii_lowercase().ends_with(".exe")
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        })
+        .unwrap_or("unknown")
+}
+
+fn display_number(monitor: HMONITOR) -> u32 {
+    let mut info: MONITORINFOEXW = unsafe { zeroed() };
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0 {
+        return 0;
+    }
+    let len = info
+        .szDevice
+        .iter()
+        .position(|&n| n == 0)
+        .unwrap_or(info.szDevice.len());
+    String::from_utf16_lossy(&info.szDevice[..len])
+        .strip_prefix(r"\\.\DISPLAY")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct PlacementTrace {
+    exe: String,
+    target: u32,
+    actual: u32,
+}
+impl PlacementTrace {
+    fn event(&self, event: &str, detail: &str) {
+        log(&format!(
+            "{event} exe={} target={} actual={} {detail}",
+            self.exe, self.target, self.actual
+        ));
+    }
+}
+
 struct LaunchAttempt {
+    trace: PlacementTrace,
     placement: Placement,
     focus: crate::focus::Attempt,
     placement_done: bool,
@@ -301,6 +367,7 @@ struct LaunchAttempt {
 impl LaunchAttempt {
     fn new(now: Instant) -> Self {
         Self {
+            trace: Default::default(),
             placement: Placement::new(now),
             focus: Default::default(),
             placement_done: false,
@@ -490,19 +557,29 @@ impl Session {
     }
 
     fn stop_game_attempts(&mut self) {
-        if self
+        for attempt in self
             .attempts
             .values()
-            .any(|attempt| !attempt.placement_done)
+            .filter(|attempt| !attempt.placement_done)
         {
-            log("INFO game placement stopped");
+            attempt
+                .trace
+                .event("INFO game placement stopped", "reason=session-ended");
         }
         self.known.extend(self.attempts.drain().map(|(key, _)| key));
     }
 
     fn poll_games(&mut self, now: Instant, target: HMONITOR, bounds: RECT) {
         self.known.retain(still_exists);
-        self.attempts.retain(|key, _| still_exists(key));
+        self.attempts.retain(|key, attempt| {
+            let exists = still_exists(key);
+            if !exists && !attempt.placement_done {
+                attempt
+                    .trace
+                    .event("INFO game placement stopped", "reason=window-closed");
+            }
+            exists
+        });
         if crate::OVERLAY.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -514,9 +591,15 @@ impl Session {
             }
             unsafe {
                 if !game_window(w) {
-                    if IsIconic(w.h) != 0 && self.attempts.remove(&key).is_some() {
-                        self.known.insert(key);
-                        log("INFO game placement stopped");
+                    if IsIconic(w.h) != 0 {
+                        if let Some(attempt) = self.attempts.remove(&key) {
+                            self.known.insert(key);
+                            if !attempt.placement_done {
+                                attempt
+                                    .trace
+                                    .event("INFO game placement stopped", "reason=minimized");
+                            }
+                        }
                     }
                     continue;
                 }
@@ -533,15 +616,28 @@ impl Session {
                     || steam_active
                     || window_pid(foreground) == std::process::id()
                     || foreground_path.ends_with(r"\explorer.exe");
-                let launch = self
-                    .attempts
-                    .entry(key)
-                    .or_insert_with(|| LaunchAttempt::new(now));
+                let monitor = MonitorFromWindow(w.h, MONITOR_DEFAULTTONULL);
+                let launch = self.attempts.entry(key).or_insert_with(|| {
+                    let mut launch = LaunchAttempt::new(now);
+                    launch.trace.exe = diagnostic_exe(&w.path).into();
+                    launch.trace.target = display_number(target);
+                    launch.trace.actual = display_number(monitor);
+                    launch
+                        .trace
+                        .event("INFO game placement detected", "reason=eligible-window");
+                    launch
+                });
                 let moving = user_moving(w.h);
                 if launch.should_yield(allowed, owns_focus) || (launch.placement_done && moving) {
                     self.known.insert(key);
+                    if !launch.placement_done {
+                        launch.trace.actual = display_number(monitor);
+                        launch.trace.event(
+                            "INFO game placement stopped",
+                            "reason=foreground-or-user-movement",
+                        );
+                    }
                     self.attempts.remove(&key);
-                    log("INFO game placement stopped");
                     continue;
                 }
                 launch.was_foreground |= owns_focus;
@@ -550,7 +646,6 @@ impl Session {
                     return;
                 }
                 if !launch.placement_done {
-                    let monitor = MonitorFromWindow(w.h, MONITOR_DEFAULTTONULL);
                     let step = launch.placement.poll(
                         now,
                         monitor as usize,
@@ -558,10 +653,15 @@ impl Session {
                         last_input(),
                         moving,
                     );
+                    if step != Step::Wait {
+                        launch.trace.actual = display_number(monitor);
+                    }
                     if step == Step::Cancelled {
                         self.known.insert(key);
+                        launch
+                            .trace
+                            .event("INFO game placement stopped", "reason=user-movement");
                         self.attempts.remove(&key);
-                        log("INFO game placement stopped");
                         continue;
                     }
                     let fitted = if self.rules.borderless
@@ -585,17 +685,22 @@ impl Session {
                                     0,
                                     SWP_NOSIZE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE,
                                 ) != 0;
-                            log(&format!(
-                                "INFO game placement request attempt={attempt} queued={queued}"
-                            ));
+                            launch.trace.event(
+                                "INFO game placement request",
+                                &format!("reason=wrong-screen attempt={attempt} queued={queued}"),
+                            );
                         }
                         Step::Verified => {
                             launch.placement_done = true;
-                            log("INFO game placement verified");
+                            launch
+                                .trace
+                                .event("INFO game placement verified", "reason=stable-on-target");
                         }
                         Step::TimedOut => {
                             launch.placement_done = true;
-                            log("WARN game placement unconfirmed");
+                            launch
+                                .trace
+                                .event("WARN game placement unconfirmed", "reason=timeout");
                         }
                         Step::Wait | Step::Cancelled => {}
                     }
