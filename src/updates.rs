@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::c_void,
     fs,
-    io::Write,
+    io::{self, Read, Write},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -408,11 +408,18 @@ pub fn install(
     release: Release,
     channel: Channel,
     allow_downgrade: bool,
+    keep_backup: bool,
     progress: Arc<AtomicU32>,
 ) -> Receiver<Result<(), String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(replace(&release, channel, allow_downgrade, &progress));
+        let _ = tx.send(replace(
+            &release,
+            channel,
+            allow_downgrade,
+            keep_backup,
+            &progress,
+        ));
     });
     rx
 }
@@ -438,6 +445,7 @@ fn replace(
     r: &Release,
     channel: Channel,
     allow_downgrade: bool,
+    keep_backup: bool,
     progress: &AtomicU32,
 ) -> Result<(), String> {
     if !r.can_install(
@@ -447,6 +455,11 @@ fn replace(
         allow_downgrade,
     ) {
         return Err("Проверьте канал и версию".into());
+    }
+    if r.version()
+        .is_none_or(|v| (v.major, v.minor, v.patch) < (0, 2, 8))
+    {
+        return Err("Эта сборка слишком стара для безопасной замены. Скачайте её из выпуска GitHub для ручной установки.".into());
     }
     let asset = r.asset()?;
     let data = download(
@@ -464,13 +477,16 @@ fn replace(
     )?;
     verify_download(asset, &data)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let root = exe.parent().ok_or("Не найдена папка NexPad")?;
+    let _root = crate::ownership::pin_directory(root).map_err(|e| e.to_string())?;
+    let original = crate::ownership::update_file_id(&exe).map_err(|e| e.to_string())?;
     let track_program = crate::storage::can_claim(&exe);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
     let tmp = exe.with_extension(format!("{stamp}.part"));
-    let backup = exe.with_extension(format!("{stamp}.bak"));
+    let backup = exe.with_extension(format!("{stamp}.update-old"));
     if r.older() {
         let profiles = crate::file("profiles.json");
         let copy = profiles.with_extension(format!("{stamp}.before-downgrade.json"));
@@ -481,24 +497,183 @@ fn replace(
     let mut stage = fs::File::create_new(&tmp).map_err(|_| "Не удалось создать файл обновления")?;
     let written = stage.write_all(&data).and_then(|_| stage.sync_all());
     drop(stage);
+    let stage_id = crate::ownership::update_file_id(&tmp).map_err(|e| e.to_string())?;
+    let pending = Pending {
+        stamp,
+        original,
+        replacement: stage_id,
+        replacement_digest: Sha256::digest(&data).into(),
+        keep_backup,
+        track_program,
+    };
+    let marker = pending_path(&exe);
+    let mut marker_id = None;
     let result = written.map_err(|e| e.to_string()).and_then(|()| {
-        swap_executable(&exe, &tmp, &backup, || {
-            std::process::Command::new(&exe)
-                .arg("--updated")
-                .spawn()
-                .map(|_| ())
-        })
+        let bytes = serde_json::to_vec(&pending).map_err(|e| e.to_string())?;
+        crate::ownership::write_new(&marker, &bytes).map_err(|e| e.to_string())?;
+        marker_id = Some(crate::ownership::update_file_id(&marker).map_err(|e| e.to_string())?);
+        swap_executable(&exe, &tmp, &backup, || restart_updated(&exe))
     });
     if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        if let Some(id) = marker_id {
+            if crate::ownership::update_file_id(&exe).is_ok_and(|id| id.same_file(original)) {
+                let _ = crate::ownership::remove_identified(&marker, id);
+            }
+            if crate::shell::remove_registered_for(&exe).is_err() {
+                crate::log("WARN failed to disable NexPad autostart after update failure");
+            }
+        }
+        if let Ok(actual) = crate::ownership::update_file_id(&tmp) {
+            if actual.same_file(stage_id) {
+                let _ = crate::ownership::remove_identified(&tmp, actual);
+            }
+        }
     }
-    result?;
-    if track_program {
-        let _ = crate::storage::record(&backup, "settings");
-        let _ = crate::storage::record(&exe, "program");
-    }
-    Ok(())
+    result
 }
+#[derive(Deserialize, Serialize)]
+struct Pending {
+    stamp: u128,
+    original: crate::ownership::FileId,
+    replacement: crate::ownership::FileId,
+    replacement_digest: [u8; 32],
+    keep_backup: bool,
+    track_program: bool,
+}
+
+impl Pending {
+    fn previous(&self, exe: &std::path::Path) -> std::path::PathBuf {
+        exe.with_extension(format!("{}.update-old", self.stamp))
+    }
+    fn saved(&self, exe: &std::path::Path) -> std::path::PathBuf {
+        exe.with_file_name(format!("NexPad.{}.bak", self.stamp))
+    }
+}
+
+fn pending_path(exe: &std::path::Path) -> std::path::PathBuf {
+    exe.with_extension("update.json")
+}
+
+fn load_pending(exe: &std::path::Path) -> io::Result<(Pending, crate::ownership::FileId)> {
+    let marker = pending_path(exe);
+    let (bytes, id) = crate::ownership::read_update_marker(&marker)?;
+    Ok((serde_json::from_slice(&bytes)?, id))
+}
+
+fn restart_updated(exe: &std::path::Path) -> io::Result<()> {
+    use std::{
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let mut child = Command::new(exe)
+        .args(["--updated", "--confirm-update"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut output = child.stdout.take().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut ready = [0];
+        let result = output.read_exact(&mut ready).map(|_| ready == [1]);
+        let _ = send.send(result);
+    });
+    let accepted = matches!(receive.recv_timeout(Duration::from_secs(8)), Ok(Ok(true)));
+    if accepted && input.write_all(&[1]).is_ok() {
+        return Ok(());
+    }
+    drop(input);
+    let _ = child.kill();
+    child.wait()?;
+    Err(io::Error::other(
+        "Новая сборка не подтвердила запуск обновления",
+    ))
+}
+
+pub fn confirm_handoff() -> io::Result<()> {
+    confirm_handoff_at(
+        &std::env::current_exe()?,
+        io::stdin().lock(),
+        io::stdout().lock(),
+    )
+}
+
+fn confirm_handoff_at(
+    exe: &std::path::Path,
+    mut input: impl Read,
+    mut output: impl Write,
+) -> io::Result<()> {
+    let (pending, _) = load_pending(exe)?;
+    if !crate::ownership::matches_update_image(
+        exe,
+        pending.replacement,
+        pending.replacement_digest,
+    )? || crate::ownership::update_file_id(&pending.previous(exe))? != pending.original
+    {
+        return Err(io::Error::other("Файлы обновления изменились"));
+    }
+
+    output.write_all(&[1])?;
+    output.flush()?;
+    let mut proceed = [0];
+    input.read_exact(&mut proceed)?;
+    if proceed == [1] {
+        Ok(())
+    } else {
+        Err(io::Error::other("Обновление отменено"))
+    }
+}
+
+pub fn finish_pending() -> io::Result<()> {
+    finish_pending_at(&std::env::current_exe()?)
+}
+
+pub fn cleanup_pending() -> bool {
+    std::env::current_exe().is_ok_and(|exe| pending_path(&exe).exists())
+}
+
+fn finish_pending_at(exe: &std::path::Path) -> io::Result<()> {
+    use crate::ownership as owned;
+    let (pending, marker) = match load_pending(exe) {
+        Ok(value) => value,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let current = owned::update_file_id(exe)?;
+    let backup = pending.previous(exe);
+    if current.same_file(pending.original) && !backup.exists() {
+        let stage = exe.with_extension(format!("{}.part", pending.stamp));
+        match owned::remove_identified(&stage, pending.replacement) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        return owned::remove_identified(&pending_path(exe), marker);
+    }
+    if !owned::matches_update_image(exe, pending.replacement, pending.replacement_digest)? {
+        return Err(io::Error::other(
+            "Текущая сборка не совпадает с файлом обновления",
+        ));
+    }
+    match owned::update_file_id(&backup) {
+        Ok(id) if id == pending.original => {
+            if pending.keep_backup {
+                owned::retain_update_copy(&backup, pending.original, &pending.saved(exe))?;
+            }
+            owned::remove_identified(&backup, pending.original)?;
+        }
+        Ok(_) => return Err(io::Error::other("Временная копия обновления была заменена")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if pending.track_program {
+        crate::storage::record(exe, "program")?;
+    }
+    owned::remove_identified(&pending_path(exe), marker)
+}
+
 fn swap_executable(
     exe: &std::path::Path,
     stage: &std::path::Path,
@@ -530,6 +705,127 @@ fn swap_executable(
         };
     }
     Ok(())
+}
+
+#[test]
+fn update_cleanup_retries_locks_and_verifies_identity() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = std::env::temp_dir().join(crate::ownership::new_id().unwrap());
+    fs::create_dir(&root).unwrap();
+    let exe = root.join("NexPad.exe");
+    let previous = exe.with_extension("1.update-old");
+    let unrelated = root.join("NexPad.99.bak");
+    let profiles = root.join("profiles.json");
+    let journal = root.join("NexPad.log");
+    fs::write(&profiles, b"preserve profiles").unwrap();
+    fs::write(&journal, b"preserve journal").unwrap();
+    fs::write(&exe, b"new").unwrap();
+    fs::write(&previous, b"old").unwrap();
+    fs::write(&unrelated, b"unrelated").unwrap();
+    let pending = Pending {
+        stamp: 1,
+        original: crate::ownership::update_file_id(&previous).unwrap(),
+        replacement: crate::ownership::update_file_id(&exe).unwrap(),
+        replacement_digest: Sha256::digest(fs::read(&exe).unwrap()).into(),
+        keep_backup: false,
+        track_program: false,
+    };
+    fs::write(pending_path(&exe), serde_json::to_vec(&pending).unwrap()).unwrap();
+    let mut answered = Vec::new();
+    assert!(confirm_handoff_at(&exe, &[0][..], &mut answered).is_err());
+    assert_eq!(answered, [1]);
+    answered.clear();
+    confirm_handoff_at(&exe, &[1][..], &mut answered).unwrap();
+    assert_eq!(answered, [1]);
+
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&previous)
+        .unwrap();
+    assert!(finish_pending_at(&exe).is_err());
+    assert!(previous.exists());
+    assert!(pending_path(&exe).exists());
+    drop(lock);
+    let renamed = root.join("test-original");
+    fs::rename(&previous, &renamed).unwrap();
+    fs::write(&previous, b"foreign").unwrap();
+    assert!(finish_pending_at(&exe).is_err());
+    assert_eq!(fs::read(&previous).unwrap(), b"foreign");
+    fs::remove_file(&previous).unwrap();
+    fs::rename(&renamed, &previous).unwrap();
+    finish_pending_at(&exe).unwrap();
+    assert!(!previous.exists());
+    assert!(!pending_path(&exe).exists());
+    assert_eq!(fs::read(&exe).unwrap(), b"new");
+    assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
+    assert_eq!(fs::read(&profiles).unwrap(), b"preserve profiles");
+    assert_eq!(fs::read(&journal).unwrap(), b"preserve journal");
+    fs::remove_file(profiles).unwrap();
+    fs::remove_file(journal).unwrap();
+    fs::remove_file(unrelated).unwrap();
+    fs::remove_file(exe).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn updater_process_fixture() {
+    if std::env::var_os("NEXPAD_UPDATER_MAPPED_FIXTURE").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
+
+#[test]
+fn update_restarts_canonical_path_and_cleans_running_image_after_exit() {
+    use std::process::{Command, Stdio};
+    let root = std::env::temp_dir().join(crate::ownership::new_id().unwrap());
+    fs::create_dir(&root).unwrap();
+    let exe = root.join("NexPad.exe");
+    let stage = exe.with_extension("1.part");
+    let previous = exe.with_extension("1.update-old");
+    let image = std::env::current_exe().unwrap();
+    fs::copy(&image, &exe).unwrap();
+    fs::copy(&image, &stage).unwrap();
+    let pending = Pending {
+        stamp: 1,
+        original: crate::ownership::update_file_id(&exe).unwrap(),
+        replacement: crate::ownership::update_file_id(&stage).unwrap(),
+        replacement_digest: Sha256::digest(fs::read(&stage).unwrap()).into(),
+        keep_backup: false,
+        track_program: false,
+    };
+    fs::write(pending_path(&exe), serde_json::to_vec(&pending).unwrap()).unwrap();
+    let mut previous_process = Command::new(&exe)
+        .args(["--exact", "updates::updater_process_fixture"])
+        .env("NEXPAD_UPDATER_MAPPED_FIXTURE", "1")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let result = swap_executable(&exe, &stage, &previous, || {
+        let status = Command::new(&exe)
+            .args(["--exact", "updates::updater_process_fixture"])
+            .stdout(Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other("fixture did not start"))
+        }
+    });
+    let _ = previous_process.kill();
+    let _ = previous_process.wait();
+    result.unwrap();
+    finish_pending_at(&exe).unwrap();
+    assert!(crate::ownership::matches_update_image(
+        &exe,
+        pending.replacement,
+        pending.replacement_digest
+    )
+    .unwrap());
+    assert!(!previous.exists());
+    assert!(!pending_path(&exe).exists());
+    fs::remove_file(exe).unwrap();
+    fs::remove_dir(root).unwrap();
 }
 
 #[test]

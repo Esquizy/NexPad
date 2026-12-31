@@ -37,6 +37,13 @@ pub struct FileId {
     created: u64,
 }
 
+impl FileId {
+    // NTFS can inherit the previous name's creation time during a replacement.
+    pub fn same_file(self, other: Self) -> bool {
+        self.volume == other.volume && self.id == other.id
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 struct Stamp {
     id: FileId,
@@ -219,6 +226,167 @@ fn set_delete(file: &File, delete: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub fn update_file_id(path: &Path) -> io::Result<FileId> {
+    let (_parents, file) = open(path, false)?;
+    id(&file, false)
+}
+
+pub fn matches_update_image(path: &Path, expected: FileId, hash: [u8; 32]) -> io::Result<bool> {
+    let (_parents, mut file) = open(path, false)?;
+    let actual = stamp(&mut file)?;
+    Ok(actual.id.same_file(expected) && actual.digest == hash)
+}
+
+pub fn read_update_marker(path: &Path) -> io::Result<(Vec<u8>, FileId)> {
+    let (_parents, file) = open(path, false)?;
+    let id = id(&file, false)?;
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(invalid("Слишком большой файл состояния обновления"));
+    }
+    Ok((bytes, id))
+}
+
+pub fn retain_update_copy(source: &Path, expected: FileId, target: &Path) -> io::Result<()> {
+    let (_parents, mut original) = open(source, false)?;
+    if id(&original, false)? != expected {
+        return Err(invalid("Исходный файл обновления изменился"));
+    }
+    let root = crate::storage::program_root()?;
+    if can_replace_known(&root, target).unwrap_or(false) {
+        let (_parents, mut existing) = open(target, false)?;
+        return if digest(&mut existing)? == digest(&mut original)? {
+            Ok(())
+        } else {
+            Err(invalid("Резервная копия обновления изменена"))
+        };
+    }
+    let _target_parents = pin_directory(
+        target
+            .parent()
+            .ok_or_else(|| invalid("Не найдена папка копии"))?,
+    )?;
+    let mut copy = File::create_new(target)?;
+    let copy_id = id(&copy, false)?;
+    let result = io::copy(&mut original, &mut copy).and_then(|_| copy.sync_all());
+    drop(copy);
+    let result = result.and_then(|_| remember(target, "settings"));
+    if result.is_err() {
+        let _ = remove_identified(target, copy_id);
+    }
+    result
+}
+
+#[derive(Clone)]
+pub struct UpdateBackup {
+    pub path: PathBuf,
+    stamp: Stamp,
+}
+
+fn update_backup_name(root: &Path, path: &Path) -> bool {
+    path.parent() == Some(root)
+        && path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix("NexPad.")?.strip_suffix(".bak"))
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn owned_update_backups(root: &Path) -> io::Result<Vec<UpdateBackup>> {
+    let list = match load(root) {
+        Ok(list) => list,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(list
+        .files
+        .into_iter()
+        .filter_map(|(path, known)| {
+            if known.kind != Kind::Data || !update_backup_name(root, &path) {
+                return None;
+            }
+            let (_parents, mut file) = open(&path, false).ok()?;
+            let stamp = stamp(&mut file).ok()?;
+            matches(&known, &stamp).then_some(UpdateBackup { path, stamp })
+        })
+        .collect())
+}
+
+pub fn update_backups() -> io::Result<Vec<UpdateBackup>> {
+    owned_update_backups(&crate::storage::program_root()?)
+}
+
+fn delete_update_backup(root: &Path, backup: &UpdateBackup) -> io::Result<()> {
+    with_lock(|| {
+        let mut list = load(root)?;
+        if !update_backup_name(root, &backup.path)
+            || !list
+                .files
+                .get(&backup.path)
+                .is_some_and(|known| known.kind == Kind::Data && matches(known, &backup.stamp))
+        {
+            return Err(invalid("Файл больше не числится резервной копией NexPad"));
+        }
+        let (_parents, mut file) = open(&backup.path, true)?;
+        if stamp(&mut file)? != backup.stamp {
+            return Err(invalid("Резервная копия изменилась"));
+        }
+        let mut obsolete_links = Vec::new();
+        for (path, receipt) in &list.files {
+            if receipt.kind != Kind::Shortcut || !allowed(root, path, Kind::Shortcut) {
+                continue;
+            }
+            let Ok((_parents, mut link)) = open(path, false) else {
+                continue;
+            };
+            let Ok(before) = stamp(&mut link) else {
+                continue;
+            };
+            if matches(receipt, &before)
+                && crate::shell::shortcut_raw_target(path).as_deref() == Some(backup.path.as_path())
+            {
+                obsolete_links.push((path.clone(), before));
+            }
+        }
+        set_delete(&file, true)?;
+        drop(file);
+        for (path, before) in obsolete_links {
+            if delete_checked(&path, &before).is_ok() {
+                list.files.remove(&path);
+            }
+        }
+        list.files.remove(&backup.path);
+        save(root, &list)
+    })
+}
+
+pub fn remove_update_backup(backup: &UpdateBackup) -> io::Result<()> {
+    delete_update_backup(&crate::storage::program_root()?, backup)
+}
+
+pub fn export_update_backup(backup: &UpdateBackup, target: &Path) -> io::Result<()> {
+    let (_parents, mut file) = open(&backup.path, false)?;
+    if stamp(&mut file)? != backup.stamp {
+        return Err(invalid("Резервная копия изменилась"));
+    }
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let _target_parents = pin_directory(
+        target
+            .parent()
+            .ok_or_else(|| invalid("Не найдена папка копии"))?,
+    )?;
+    let mut copy = File::create_new(target)?;
+    let id = id(&copy, false)?;
+    let result = io::copy(&mut file, &mut copy).and_then(|_| copy.sync_all());
+    drop(copy);
+    if result.is_err() {
+        let _ = remove_identified(target, id);
+    }
+    result
 }
 
 pub fn remove_identified(path: &Path, expected: FileId) -> io::Result<()> {
@@ -606,7 +774,7 @@ fn apply(root: &Path, plan: &Plan) -> io::Result<usize> {
     Ok(skipped)
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let _guards = pin_directory(path.parent().ok_or_else(|| invalid("Нет выходной папки"))?)?;
     File::create_new(path)?.write_all(bytes)
 }
@@ -734,6 +902,31 @@ mod tests {
             // The UUID root was created by this fixture.
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn update_backup_preview_and_delete_preserve_unmanaged_files() {
+        let fixture = Fixture::new();
+        let root = fixture.setup("NexPad");
+        let managed = root.join("NexPad.123.bak");
+        let unmanaged = root.join("NexPad.456.bak");
+        fixture.own(&root, &managed, Kind::Data, "known backup");
+        fs::write(&unmanaged, "foreign backup").unwrap();
+        let preview = owned_update_backups(&root).unwrap();
+        assert_eq!(preview.len(), 1);
+        assert!(managed.exists());
+        fs::write(&managed, "changed after preview").unwrap();
+        assert!(delete_update_backup(&root, &preview[0]).is_err());
+        assert_eq!(
+            fs::read_to_string(&managed).unwrap(),
+            "changed after preview"
+        );
+        fixture.own(&root, &managed, Kind::Data, "known backup");
+        let preview = owned_update_backups(&root).unwrap();
+        delete_update_backup(&root, &preview[0]).unwrap();
+        assert!(!managed.exists());
+        assert_eq!(fs::read_to_string(&unmanaged).unwrap(), "foreign backup");
+        assert!(root.join(PROGRAM).exists());
     }
 
     #[test]

@@ -888,6 +888,7 @@ impl App {
             release,
             self.cfg.channel,
             allow_downgrade,
+            self.cfg.keep_update_backup,
             self.download.clone(),
         ));
     }
@@ -1134,6 +1135,16 @@ impl App {
                 "Проверять при открытии",
                 "Установка только по кнопке.",
             );
+            toggle(
+                u,
+                &mut self.cfg.keep_update_backup,
+                "Сохранять предыдущий EXE",
+                "Резервная копия предназначена только для ручного восстановления.",
+            );
+            if self.install.is_none() && updates::cleanup_pending() {
+                muted(u, "Очистка после обновления ещё не завершена. Закройте программы, занявшие файлы NexPad, и откройте приложение снова.");
+            }
+            self.update_backup_controls(u);
             if self.history {
                 u.collapsing(
                     "Изменения установленной версии",
@@ -1143,6 +1154,77 @@ impl App {
                 );
             }
         });
+    }
+
+    fn update_backup_controls(&mut self, u: &mut Ui) {
+        if u.add_enabled(
+            self.install.is_none(),
+            Button::new("Показать резервные EXE"),
+        )
+        .clicked()
+        {
+            self.update_backups =
+                Some(crate::ownership::update_backups().map_err(|e| e.to_string()));
+        }
+        let mut export = None;
+        if let Some(items) = &self.update_backups {
+            match items {
+                Ok(items) if items.is_empty() => {
+                    muted(u, "Управляемых резервных копий нет.");
+                }
+                Ok(items) => {
+                    for backup in items {
+                        u.horizontal_wrapped(|u| {
+                            u.label(
+                                backup
+                                    .path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy(),
+                            );
+                            if u.button("Сохранить EXE для ручного отката").clicked()
+                            {
+                                export = Some(backup.clone());
+                            }
+                            if u.button("Удалить копию").clicked() {
+                                self.delete_update_backup = Some(backup.clone());
+                            }
+                        });
+                    }
+                }
+                Err(error) => {
+                    u.colored_label(Color32::LIGHT_RED, error);
+                }
+            }
+        }
+        if let Some(backup) = export {
+            if let Some(folder) = shell::choose_folder("Куда сохранить EXE для ручной установки?")
+            {
+                let mut path = folder.join(backup.path.file_name().unwrap_or_default());
+                path.set_extension("exe");
+                let result = crate::ownership::export_update_backup(&backup, &path)
+                    .map_err(|e| e.to_string());
+                self.result(result, "Копия сохранена для ручной установки");
+            }
+        }
+        if let Some(backup) = self.delete_update_backup.clone() {
+            let name = format!(
+                "{}\nСвязанные ярлыки этой копии также будут удалены.",
+                backup.path.display()
+            );
+            if let Some(accept) =
+                Self::update_confirmation(u.ctx(), "Удалить резервный EXE?", &name)
+            {
+                self.delete_update_backup = None;
+                if accept {
+                    let result =
+                        crate::ownership::remove_update_backup(&backup).map_err(|e| e.to_string());
+                    self.result(result, "Резервная копия удалена");
+                    self.update_backups =
+                        Some(crate::ownership::update_backups().map_err(|e| e.to_string()));
+                }
+            }
+        }
     }
 
     fn update_confirmation(c: &Context, title: &str, description: &str) -> Option<bool> {
@@ -1209,42 +1291,44 @@ impl App {
         u.checkbox(&mut self.cfg.advanced_settings, "Расширенные настройки");
         if self.cfg.advanced_settings {
             u.collapsing("Расположение данных", |u| {
-            let data = storage::data();
-            u.label(format!("Профили и настройки · {}", data.display()));
-            let app = storage::program_root().unwrap_or_else(|_| data.to_path_buf());
-            if u.button("Открыть папку NexPad").clicked() && !shell::open(&app.to_string_lossy())
-            {
-                self.say("Не удалось открыть папку NexPad", true);
-            }
-            let policy = &mut self.cfg.log_policy;
-            u.add(Slider::new(&mut policy.days, 1..=30).text("Срок хранения, дней"))
-                .on_hover_text("Старые закрытые журналы удаляются после этого срока.");
-            u.add(Slider::new(&mut policy.file_mib, 1..=16).text("Размер файла, МБ"))
-                .on_hover_text("При достижении размера NexPad начинает новый журнал. Ротация выполняется также раз в сутки.");
-            u.add(Slider::new(&mut policy.total_mib, (policy.file_mib * 2)..=128).text("Общий лимит, МБ"))
-                .on_hover_text("При достижении лимита сначала удаляются старые закрытые журналы NexPad.");
-            let logs = journal::folder();
-            u.label(format!("Журналы · {}", logs.display()));
-            self.journal_warning(u, !logs.is_dir());
-            u.horizontal_wrapped(|u| {
-                if u.button("Открыть журналы").clicked() && !shell::open(&logs.to_string_lossy())
+                let data = storage::data();
+                u.label(format!("Профили и настройки · {}", data.display()));
+                let app = storage::program_root().unwrap_or_else(|_| data.to_path_buf());
+                if u.button("Открыть папку NexPad").clicked()
+                    && !shell::open(&app.to_string_lossy())
                 {
-                    self.say("Не удалось открыть папку журналов", true);
+                    self.say("Не удалось открыть папку NexPad", true);
                 }
-                if u.button("Выбрать папку журналов…").clicked() {
-                    self.choose_log_folder();
-                }
-                if u.button("Создать ярлык в папке…").clicked() {
-                    if let Some(path) = shell::choose_folder("Где создать ярлык NexPad?")
+                let policy = &mut self.cfg.log_policy;
+                u.add(Slider::new(&mut policy.file_mib, 1..=16).text("Размер сегмента, МиБ"));
+                u.add(
+                    Slider::new(&mut policy.total_mib, (policy.file_mib * 2)..=128)
+                        .text("Предупреждать при размере, МиБ"),
+                );
+                muted(u, "История хранится, пока вы не удалите её вручную.");
+                let logs = journal::folder();
+                u.label(format!("Журналы · {}", logs.display()));
+                self.journal_warning(u, !logs.is_dir());
+                u.horizontal_wrapped(|u| {
+                    if u.button("Открыть журналы").clicked()
+                        && !shell::open(&logs.to_string_lossy())
                     {
-                        self.result(
-                            shell::shortcut(Some(&path)).map_err(|e| e.to_string()),
-                            "Ярлык создан",
-                        );
+                        self.say("Не удалось открыть папку журналов", true);
                     }
-                }
+                    if u.button("Выбрать папку журналов…").clicked() {
+                        self.choose_log_folder();
+                    }
+                    if u.button("Создать ярлык в папке…").clicked() {
+                        if let Some(path) = shell::choose_folder("Где создать ярлык NexPad?")
+                        {
+                            self.result(
+                                shell::shortcut(Some(&path)).map_err(|e| e.to_string()),
+                                "Ярлык создан",
+                            );
+                        }
+                    }
+                });
             });
-        });
         }
         box_ui(u, "Окно и запуск", |u| {
             if toggle(
@@ -1340,6 +1424,7 @@ impl App {
                                 cfg.geometry = self.cfg.geometry;
                                 cfg.last_version = VERSION.into();
                                 cfg.auto_update = self.cfg.auto_update;
+                                cfg.keep_update_backup = self.cfg.keep_update_backup;
                                 cfg.channel = self.cfg.channel;
                                 if let Err(e) = display::plan(&cfg.profiles[0].screens) {
                                     cfg.profiles[0].screens = self.cfg.profiles[0].screens.clone();
@@ -1448,6 +1533,7 @@ impl App {
         }
 
         box_ui(u, "Журнал для отправки", |u| {
+            self.journal_history_panel(u);
             if self.journal_warning(u, !journal::folder().is_dir())
                 && u.button("Выбрать папку журналов…").clicked()
             {
@@ -1488,6 +1574,118 @@ impl App {
                 }
             }
         });
+    }
+
+    fn journal_history_panel(&mut self, u: &mut Ui) {
+        u.collapsing("История сеансов", |u| {
+            if self.journal_history.is_none() || u.button("Обновить историю").clicked()
+            {
+                self.journal_history = Some(journal::history().map_err(|e| e.to_string()));
+                self.journal_segment = 0;
+                self.journal_page = 0;
+                self.journal_text = None;
+            }
+            match &self.journal_history {
+                Some(Ok(history)) => {
+                    let bytes = history.parts.iter().map(|entry| entry.size).sum::<u64>();
+                    let mib = 1024 * 1024;
+                    u.label(format!(
+                        "Журнал занимает {:.1} МиБ",
+                        bytes as f64 / mib as f64
+                    ));
+                    if bytes >= u64::from(history.warning_mib) * mib
+                        || history.free_bytes.is_some_and(|free| free < 128 * mib)
+                    {
+                        u.colored_label(
+                            Color32::LIGHT_RED,
+                            "Проверьте размер журнала и свободное место на диске.",
+                        );
+                    }
+                    if let Some(free) = history.free_bytes {
+                        muted(
+                            u,
+                            format!("Свободно на диске · {:.1} МиБ", free as f64 / mib as f64),
+                        );
+                    }
+                    if history.parts.is_empty() {
+                        muted(u, "Нет записей журнала.");
+                        return;
+                    }
+                    let old = self.journal_segment;
+                    ComboBox::from_id_salt("journal-history-segment")
+                        .selected_text(history.parts[old].label())
+                        .show_ui(u, |u| {
+                            for (i, part) in history.parts.iter().enumerate() {
+                                u.selectable_value(&mut self.journal_segment, i, part.label());
+                            }
+                        });
+                    let segment = &history.parts[self.journal_segment];
+                    if old != self.journal_segment {
+                        self.journal_page = 0;
+                        self.journal_text = None;
+                    }
+                    let prior = self.journal_page;
+                    u.horizontal_wrapped(|u| {
+                        if u.add_enabled(prior > 0, Button::new("Назад")).clicked() {
+                            self.journal_page -= 1;
+                        }
+                        u.label(format!(
+                            "Фрагмент {} / {}",
+                            self.journal_page + 1,
+                            segment.page_count()
+                        ));
+                        if u.add_enabled(prior + 1 < segment.page_count(), Button::new("Далее"))
+                            .clicked()
+                        {
+                            self.journal_page += 1;
+                        }
+                        if segment.can_remove() && u.button("Удалить сегмент").clicked()
+                        {
+                            self.journal_delete = Some(segment.clone());
+                        }
+                    });
+                    if self.journal_text.is_none() || prior != self.journal_page {
+                        self.journal_text = Some(
+                            segment
+                                .read_page(self.journal_page)
+                                .map_err(|e| e.to_string()),
+                        );
+                    }
+                    match &self.journal_text {
+                        Some(Ok(text)) => {
+                            let mut view = text.as_str();
+                            u.add(
+                                TextEdit::multiline(&mut view)
+                                    .desired_rows(12)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        }
+                        Some(Err(error)) => {
+                            u.colored_label(Color32::LIGHT_RED, error);
+                        }
+                        None => {}
+                    }
+                }
+                Some(Err(error)) => {
+                    u.colored_label(Color32::LIGHT_RED, error);
+                }
+                None => {}
+            }
+        });
+        if let Some(segment) = self.journal_delete.clone() {
+            if let Some(accept) =
+                Self::update_confirmation(u.ctx(), "Удалить сегмент журнала?", segment.label())
+            {
+                self.journal_delete = None;
+                if accept {
+                    self.result(
+                        segment.remove().map_err(|e| e.to_string()),
+                        "Сегмент удалён",
+                    );
+                    self.journal_history = None;
+                }
+            }
+        }
     }
 
     fn journal_warning(&mut self, u: &mut Ui, folder_missing: bool) -> bool {

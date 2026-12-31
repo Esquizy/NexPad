@@ -228,6 +228,34 @@ pub fn startup(enable: bool) -> std::io::Result<()> {
     }
     Ok(())
 }
+pub fn shortcut_raw_target(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{
+        core::{Interface, HSTRING},
+        Win32::{System::Com::*, UI::Shell::*},
+    };
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let target = (|| {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let persist: IPersistFile = link.cast().ok()?;
+            persist
+                .Load(&HSTRING::from(path.as_os_str()), STGM_READ)
+                .ok()?;
+            let mut raw = [0; 32768];
+            link.GetPath(&mut raw, std::ptr::null_mut(), SLGP_RAWPATH.0 as _)
+                .ok()?;
+            let len = raw.iter().position(|&n| n == 0)?;
+            (len != 0).then(|| OsString::from_wide(&raw[..len]).into())
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+        target
+    }
+}
+
 pub fn shortcut(directory: Option<&std::path::Path>) -> windows::core::Result<()> {
     let exe = std::env::current_exe()?;
     let path = shortcut_for(directory, &exe)?;

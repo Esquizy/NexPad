@@ -120,8 +120,15 @@ struct App {
     channel_prompt: Option<updates::Channel>,
     notes_channel: Option<updates::Channel>,
     downgrade_prompt: Option<Release>,
+    update_backups: Option<Result<Vec<ownership::UpdateBackup>, String>>,
+    delete_update_backup: Option<ownership::UpdateBackup>,
     feedback_category: usize,
     shared_log: Result<String, String>,
+    journal_history: Option<Result<journal::History, String>>,
+    journal_segment: usize,
+    journal_page: u64,
+    journal_text: Option<Result<String, String>>,
+    journal_delete: Option<journal::HistoryPart>,
 }
 #[derive(Default)]
 struct ReleaseCheck {
@@ -597,6 +604,9 @@ fn main() -> eframe::Result<()> {
         std::process::exit(code);
     }
     let updated = std::env::args_os().any(|a| a == "--updated");
+    if args.iter().any(|arg| arg == "--confirm-update") && updates::confirm_handoff().is_err() {
+        return Ok(());
+    }
     if updated {
         for _ in 0..120 {
             if !shell::present() {
@@ -660,6 +670,15 @@ fn main() -> eframe::Result<()> {
         }
     }
     journal::init(cfg.log_policy);
+    std::thread::spawn(|| {
+        for _ in 0..30 {
+            if updates::finish_pending().is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        log("WARN update cleanup pending");
+    });
     let setup = !cfg.ready;
     let history = updated || (!cfg.last_version.is_empty() && cfg.last_version != VERSION);
     let saved = cfg.clone();
@@ -787,8 +806,15 @@ fn main() -> eframe::Result<()> {
                 channel_prompt: None,
                 notes_channel: None,
                 downgrade_prompt: None,
+                update_backups: None,
+                delete_update_backup: None,
                 feedback_category: 0,
                 shared_log: Ok(String::new()),
+                journal_history: None,
+                journal_segment: 0,
+                journal_page: 0,
+                journal_text: None,
+                journal_delete: None,
             };
             if h == 0 {
                 app.say("Системный трей недоступен", true)
