@@ -232,6 +232,13 @@ impl App {
             }
         }
     }
+    fn audio_label(&self, p: &Profile) -> String {
+        p.screens
+            .first()
+            .and_then(|s| self.devices.iter().find(|d| d.id == s.id))
+            .map(|d| d.label.split(" · ").next().unwrap().to_string())
+            .unwrap_or_default()
+    }
     fn switch(&mut self, c: &Context, i: usize) {
         let p = self.cfg.profiles[i].clone();
         log(&format!(
@@ -246,6 +253,16 @@ impl App {
             self.say(e, true);
             return;
         }
+        // HDMI endpoints may only become active after the display switch.
+        // Preflight informs routing without blocking display recovery/hotplug.
+        let preview = audio::Route {
+            profile: p.clone(),
+            label: self.audio_label(&p),
+            ..Default::default()
+        };
+        if preview.awaits_endpoint(&self.endpoints) {
+            log("INFO audio endpoint pending before display switch");
+        }
         let begin = i != 0 && self.original.is_none();
         self.remember();
         if begin {
@@ -253,7 +270,16 @@ impl App {
                 self.say(e, true);
                 return;
             }
-            self.original = Some(audio::defaults());
+            let pending = self.router.pending_restore(&self.route);
+            let mut original = audio::defaults();
+            if let Some(pending) = pending {
+                for (id, saved) in original.iter_mut().zip(pending) {
+                    if !saved.is_empty() {
+                        *id = saved;
+                    }
+                }
+            }
+            self.original = Some(original);
         }
         if let Err(e) = display::apply(&p.screens, i == 0) {
             if begin {
@@ -287,38 +313,46 @@ impl App {
             });
         }
         self.active = Some(i);
-        let label = p
-            .screens
-            .first()
-            .and_then(|s| self.devices.iter().find(|d| d.id == s.id))
-            .map(|d| d.label.split(" · ").next().unwrap().to_string())
-            .unwrap_or_default();
+        let label = self.audio_label(&p);
         self.route = audio::Route {
             profile: p.clone(),
             label,
             communications: self.cfg.communications,
             smooth: self.cfg.smooth,
-            restore: if i == 0 { self.original.take() } else { None },
+            restore: if i == 0 {
+                self.original
+                    .take()
+                    .or_else(|| self.router.pending_restore(&self.route))
+            } else {
+                None
+            },
             volumes: if self.cfg.remember_volume {
                 self.cfg.volumes.clone()
             } else {
                 Default::default()
             },
         };
-        let _ = self.router.tx.send((self.route.clone(), [true, true]));
+        let queued = self.router.submit(&self.route, [true, true]);
         self.scan();
         log(&format!(
             "INFO profile {i} applied, steam={} rescue={rescue}",
             p.steam
         ));
-        self.say(
-            if rescue {
-                "Возврат на ПК".into()
-            } else {
-                format!("Включён режим «{}»", p.name)
-            },
-            false,
-        );
+        let mode = if rescue {
+            "Возврат на ПК".into()
+        } else {
+            format!("Экраны режима «{}» применены", p.name)
+        };
+        let notice = if !queued {
+            format!("{mode}. Служба переключения звука недоступна")
+        } else if self.route.awaits_endpoint(&self.endpoints) {
+            format!("{mode}. Ожидаем аудиоустройство")
+        } else if self.route.needs(false) || self.route.needs(true) {
+            format!("{mode}. Проверяем аудиоустройства")
+        } else {
+            mode
+        };
+        self.say(notice, !queued);
         if !rescue
             && p.steam != 0
             && !shell::open(if p.steam == 2 {
@@ -434,8 +468,15 @@ impl App {
                 }
             }
         }
-        while let Ok(s) = self.router.rx.try_recv() {
-            self.say(s, true)
+        let mut messages = Vec::new();
+        let mut warning = false;
+        while let Some((msg, error)) = self.router.next() {
+            messages.push(msg);
+            warning |= error;
+        }
+        if !messages.is_empty() {
+            self.current = [audio::current(false), audio::current(true)];
+            self.say(messages.join(". "), warning);
         }
         for source in updates::Source::ALL {
             let check = &mut self.release_checks[source.index()];
