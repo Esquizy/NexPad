@@ -29,7 +29,7 @@ fn output(u: &mut Ui, title: &str, mic: bool, id: &mut String, all: &[Endpoint],
     ComboBox::from_id_salt(title)
         .width(u.available_width())
         .truncate()
-        .selected_text(audio::title(all, id))
+        .selected_text(audio::title(all, id, mic))
         .show_ui(u, |u| {
             u.set_max_width(520.);
             u.selectable_value(id, String::new(), "Без изменений");
@@ -37,7 +37,7 @@ fn output(u: &mut Ui, title: &str, mic: bool, id: &mut String, all: &[Endpoint],
                 u.selectable_value(id, "@screen".into(), "Динамики основного экрана");
             }
             for e in all.iter().filter(|e| e.mic == mic) {
-                u.selectable_value(id, e.id.clone(), audio::title(all, &e.id));
+                u.selectable_value(id, e.id.clone(), audio::title(all, &e.id, mic));
             }
         });
 }

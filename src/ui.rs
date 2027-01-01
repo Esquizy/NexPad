@@ -311,7 +311,7 @@ fn card(u: &mut Ui, i: usize, app: &App, active: bool) -> (bool, bool) {
                     format!(
                         "{} · {}",
                         screen.info(),
-                        audio::title(&app.endpoints, &v.output)
+                        audio::title(&app.endpoints, &v.output, false)
                     )
                 },
             );
@@ -624,8 +624,14 @@ impl App {
                             }
                             u.horizontal_wrapped(|u| {
                                 for (label, text) in [
-                                    ("Выход", audio::title(&self.endpoints, &self.current[0])),
-                                    ("Микрофон", audio::title(&self.endpoints, &self.current[1])),
+                                    (
+                                        "Выход",
+                                        audio::title(&self.endpoints, &self.current[0], false),
+                                    ),
+                                    (
+                                        "Микрофон",
+                                        audio::title(&self.endpoints, &self.current[1], true),
+                                    ),
                                     (
                                         "Steam",
                                         ["Без изменений", "Steam", "Big Picture"][profile.steam]

@@ -236,14 +236,14 @@ impl App {
             Row::Output,
             format!(
                 "Звук     ›    {}",
-                audio::title(&self.endpoints, &self.current[0])
+                audio::title(&self.endpoints, &self.current[0], false)
             ),
         ));
         v.push((
             Row::Mic,
             format!(
                 "Микрофон     ›    {}",
-                audio::title(&self.endpoints, &self.current[1])
+                audio::title(&self.endpoints, &self.current[1], true)
             ),
         ));
         v.push((
@@ -360,30 +360,20 @@ impl App {
                 if !mic {
                     self.remember()
                 }
-                if audio::select(&id, self.cfg.communications).is_ok() {
-                    self.current[mic as usize] = id.clone();
-                    self.route.profile.set_device(mic, id.clone());
-                    self.route.communications = self.cfg.communications;
-                    if !mic {
-                        self.route.profile.volume = None
+
+                self.route.profile.set_device(mic, id.clone());
+                self.route.communications = self.cfg.communications;
+                if !mic {
+                    self.route.profile.volume = None
+                }
+                if self.router.submit(&self.route, [!mic, mic]) {
+                    if let Some(i) = self.active_index().filter(|_| save) {
+                        self.cfg.profiles[i].set_device(mic, id);
                     }
-                    let _ = self.router.tx.send((self.route.clone(), [!mic, mic]));
-                    if save {
-                        if let Some(i) = self.active_index() {
-                            self.cfg.profiles[i].set_device(mic, id);
-                        }
-                    }
-                    log("INFO menu device changed");
-                    self.say(
-                        if save {
-                            "Сохранено в профиле"
-                        } else {
-                            "Устройство изменено"
-                        },
-                        false,
-                    )
+                    log("INFO menu device requested");
+                    self.say("Проверяем устройство", false)
                 } else {
-                    self.say("Windows не переключила устройство", true)
+                    self.say("Служба переключения звука недоступна", true)
                 }
             }
             Row::Mute(_) | Row::Volume => {
