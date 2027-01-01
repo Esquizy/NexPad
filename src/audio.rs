@@ -330,8 +330,16 @@ use std::sync::{
 struct Request {
     cancelled: AtomicBool,
     confirmed: AtomicBool,
+    partial_complete: AtomicBool,
 }
 impl Request {
+    fn record(&self, result: &Outcome) {
+        match result {
+            Outcome::Confirmed => self.confirmed.store(true, Ordering::Release),
+            Outcome::PartialRestore => self.partial_complete.store(true, Ordering::Release),
+            _ => {}
+        }
+    }
     fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -418,7 +426,9 @@ impl Router {
     pub fn pending_restore(&self, route: &Route) -> Option<[String; 6]> {
         let mut saved = route.restore.clone()?;
         for (i, request) in self.requests.iter().enumerate() {
-            if !route.profile.device(i == 1).is_empty() || request.confirmed.load(Ordering::Acquire)
+            if !route.profile.device(i == 1).is_empty()
+                || request.confirmed.load(Ordering::Acquire)
+                || request.partial_complete.load(Ordering::Acquire)
             {
                 saved[i * 3..i * 3 + 3].fill(String::new());
             }
@@ -427,19 +437,77 @@ impl Router {
     }
 }
 
+// Only undo roles changed to the attempted ID. A later manual choice wins,
+// including while a failed rollback is awaiting another verification.
+struct Probe {
+    before: [String; 6],
+    target: [String; 6],
+}
+impl Probe {
+    fn new(
+        route: &Route,
+        endpoint: Option<&Endpoint>,
+        mic: bool,
+        before: [String; 6],
+    ) -> Option<Self> {
+        let start = if mic { 3 } else { 0 };
+        let mut target: [String; 6] = Default::default();
+        if let Some(e) = endpoint {
+            let count = if route.communications { 3 } else { 2 };
+            target[start..start + count].fill(e.id.clone());
+        } else {
+            target[start..start + 3].clone_from_slice(&route.restore.as_ref()?[start..start + 3]);
+        }
+        // Never start a probe when a touched role cannot be rolled back.
+        for (old, wanted) in before.iter().zip(&mut target) {
+            if old == wanted {
+                wanted.clear();
+            }
+            if old.is_empty() && !wanted.is_empty() {
+                return None;
+            }
+        }
+        Some(Self { before, target })
+    }
+    fn rollback(
+        &mut self,
+        actual: &[String; 6],
+        mut write: impl FnMut(&[String; 6]) -> [String; 6],
+    ) -> bool {
+        let mut undo: [String; 6] = Default::default();
+        for (i, wanted) in self.target.iter_mut().enumerate() {
+            if wanted.is_empty() || actual[i].is_empty() {
+                continue;
+            }
+            if actual[i] == *wanted {
+                undo[i].clone_from(&self.before[i]);
+            } else {
+                wanted.clear();
+            }
+        }
+        if undo.iter().any(|id| !id.is_empty()) {
+            let after = write(&undo);
+            for (i, id) in undo.iter().enumerate() {
+                if !id.is_empty() && after[i] == *id {
+                    self.target[i].clear();
+                }
+            }
+        }
+        self.target.iter().all(String::is_empty)
+    }
+}
+
 const WARN_AFTER: u32 = 26;
 #[derive(Default)]
 struct Progress {
     // Canonical endpoint ID, or an empty string for a completed restore.
     applied: Option<String>,
-    backup: Option<String>,
-    rollback_failed: bool,
+    using_backup: bool,
+    repair: Option<Probe>,
     retries: u32,
     errors: u32,
 }
 impl Progress {
-    // Core Audio writes one role at a time. A failed probe may already have
-    // moved Console, so verify the previous backup again before returning.
     fn attempt(
         &mut self,
         result: Outcome,
@@ -447,24 +515,13 @@ impl Progress {
         mut select_backup: impl FnMut(&str) -> bool,
     ) -> Outcome {
         if result != Outcome::Retry {
-            self.backup = None;
-            self.rollback_failed = false;
+            self.using_backup = false;
             return result;
         }
         self.retries = self.retries.saturating_add(1);
-        if let Some(id) = self.backup.as_deref() {
-            if !select_backup(id) {
-                if !self.rollback_failed {
-                    self.rollback_failed = true;
-                    return Outcome::RollbackFailed;
-                }
-            } else if self.rollback_failed {
-                self.rollback_failed = false;
-                return Outcome::Backup;
-            }
-        } else if self.retries == WARN_AFTER {
-            if let Some(id) = backup.filter(|id| select_backup(id)) {
-                self.backup = Some(id.to_owned());
+        if self.retries == WARN_AFTER {
+            if backup.is_some_and(|id| select_backup(id)) {
+                self.using_backup = true;
                 return Outcome::Backup;
             }
             return Outcome::Unavailable;
@@ -562,13 +619,30 @@ pub fn router() -> Router {
                         false,
                     );
                 }
-                if !id.is_empty()
-                    && endpoint.is_none()
-                    && state.backup.is_some()
-                    && !state.rollback_failed
-                {
+                let rollback = |probe: &mut Probe| {
+                    probe.rollback(&defaults(), |undo| {
+                        restore(undo, mic, request);
+                        defaults()
+                    })
+                };
+                if let Some(repair) = &mut state.repair {
+                    if rollback(repair) {
+                        state.repair = None;
+                        log("INFO audio rollback resolved");
+                    }
                     continue;
                 }
+                let probe = if state.using_backup {
+                    if !id.is_empty() && endpoint.is_none() {
+                        continue;
+                    }
+                    let Some(probe) = Probe::new(&route, endpoint, mic, defaults()) else {
+                        continue;
+                    };
+                    Some(probe)
+                } else {
+                    None
+                };
                 let result = if id.is_empty() {
                     restore_verified(route.restore.as_ref().unwrap(), mic, request)
                 } else if endpoint
@@ -581,13 +655,21 @@ pub fn router() -> Router {
                 if request.cancelled() {
                     continue;
                 }
-                let backup = endpoints
-                    .as_ref()
-                    .ok()
-                    .and_then(|list| route.backup(list, mic));
-                let result = state.attempt(result, backup, |alt| {
-                    select_verified(alt, mic, route.communications, request)
-                });
+                let result = if let Some(mut probe) = probe.filter(|_| result == Outcome::Retry) {
+                    if rollback(&mut probe) {
+                        continue;
+                    }
+                    state.repair = Some(probe);
+                    Outcome::RollbackFailed
+                } else {
+                    let backup = endpoints
+                        .as_ref()
+                        .ok()
+                        .and_then(|list| route.backup(list, mic));
+                    state.attempt(result, backup, |alt| {
+                        select_verified(alt, mic, route.communications, request)
+                    })
+                };
                 if request.cancelled() {
                     continue;
                 }
@@ -608,7 +690,7 @@ pub fn router() -> Router {
                             "INFO sound routed"
                         });
                         state.applied = Some(endpoint.map(|e| e.id.clone()).unwrap_or_default());
-                        request.confirmed.store(true, Ordering::Release);
+                        request.record(&result);
                         notify(
                             if mic {
                                 "Windows подтвердила микрофон"
@@ -621,6 +703,7 @@ pub fn router() -> Router {
                     Outcome::PartialRestore => {
                         // Known roles are done. Do not retry them over a manual change.
                         state.applied = Some(String::new());
+                        request.record(&result);
                         log(&format!("WARN incomplete audio snapshot mic={mic}"));
                         notify(
                             if mic {
@@ -638,9 +721,9 @@ pub fn router() -> Router {
                         ));
                         notify(
                             if mic {
-                                "Не удалось вернуть все роли запасного микрофона"
+                                "Не удалось вернуть прежние роли микрофона"
                             } else {
-                                "Не удалось вернуть все роли запасного аудиовыхода"
+                                "Не удалось вернуть прежние роли аудиовыхода"
                             },
                             true,
                         );
@@ -865,33 +948,87 @@ mod route_verification_tests {
     #[test]
     fn failed_primary_probe_rolls_console_back_and_reports_failed_rollback() {
         let mut state = Progress::default();
-        let mut roles = ["pc", "pc", "chat", "", "", ""].map(str::to_owned);
-        let mut probe = |allow_rollback: bool| {
-            // Console succeeds, Multimedia rejects the primary endpoint.
-            roles[0] = "main".into();
-            assert!(!selected_roles_match(&roles, "main", false, false));
-            let result = state.attempt(Outcome::Retry, Some("Backup"), |id| {
-                if allow_rollback {
-                    roles[0] = id.into();
-                    roles[1] = id.into();
-                }
-                selected_roles_match(&roles, id, false, false)
-            });
-            assert_eq!(roles[2], "chat");
-            (result, selected_roles_match(&roles, "Backup", false, false))
-        };
         for _ in 1..WARN_AFTER {
-            assert_eq!(probe(true), (Outcome::Retry, false));
+            assert_eq!(
+                state.attempt(Outcome::Retry, Some("Backup"), |_| panic!()),
+                Outcome::Retry
+            );
         }
-        assert_eq!(probe(true), (Outcome::Backup, true));
-        assert_eq!(probe(true), (Outcome::Retry, true));
-        assert_eq!(probe(false), (Outcome::RollbackFailed, false));
-        assert_eq!(probe(true), (Outcome::Backup, true));
+        let mut roles = ["main", "pc", "chat", "", "", ""].map(str::to_owned);
+        let result = state.attempt(Outcome::Retry, Some("Backup"), |id| {
+            roles[..2].fill(id.into());
+            selected_roles_match(&roles, id, false, false)
+        });
+        assert_eq!(result, Outcome::Backup);
+        assert!(state.using_backup);
+        let mut probe = Probe::new(
+            &Route::default(),
+            Some(&ep("main", false, true)),
+            false,
+            roles.clone(),
+        )
+        .unwrap();
+        roles[0] = "main".into();
+        assert!(!probe.rollback(&roles, |_| roles.clone()));
+        assert!(probe.rollback(&roles, |undo| {
+            assert_eq!(undo, &["Backup", "", "", "", "", ""]);
+            let mut after = roles.clone();
+            after[0].clone_from(&undo[0]);
+            assert!(selected_roles_match(&after, "Backup", false, false));
+            after
+        }));
         assert_eq!(
             state.attempt(Outcome::Confirmed, None, |_| panic!()),
             Outcome::Confirmed
         );
-        assert!(state.backup.is_none());
+        assert!(!state.using_backup);
+    }
+
+    #[test]
+    fn failed_probe_preserves_manual_roles_after_backup() {
+        let route = Route::default();
+        let main = ep("main", false, true);
+        let manual = ["manual", "music", "call", "mic", "mic", "chat"].map(str::to_owned);
+        let probe = || Probe::new(&route, Some(&main), false, manual.clone()).unwrap();
+        // Full rejection: no role changed and no write is allowed.
+        assert!(probe().rollback(&manual, |_| panic!("unexpected reassertion")));
+        let mut partial = manual.clone();
+        partial[0] = main.id.clone();
+        assert!(probe().rollback(&partial, |undo| {
+            assert_eq!(undo, &["manual", "", "", "", "", ""]);
+            manual.clone()
+        }));
+        // A subsequent user choice also wins over a delayed rollback retry.
+        let mut failed = probe();
+        assert!(!failed.rollback(&partial, |_| partial.clone()));
+        partial[0] = "another".into();
+        assert!(failed.rollback(&partial, |_| panic!("overwrote manual choice")));
+    }
+
+    #[test]
+    fn completed_partial_restore_releases_snapshot_for_next_tv_session() {
+        let (tx, _commands) = channel();
+        let (_events, rx) = channel();
+        let router = Router::new(tx, rx);
+        let saved = ["pc", "pc", "", "", "", ""].map(str::to_owned);
+        let route = Route {
+            restore: Some(saved.clone()),
+            ..Default::default()
+        };
+        let mut actual = ["pc", "tv", "backup", "", "", ""].map(str::to_owned);
+        let request = &router.requests[0];
+        request.record(&restored_roles(&actual, &saved, false));
+        assert_eq!(router.pending_restore(&route), route.restore);
+        actual[1] = "pc".into();
+        request.record(&restored_roles(&actual, &saved, false));
+        assert!(!request.confirmed.load(Ordering::Acquire));
+        let manual = ["manual", "manual", "call", "", "", ""].map(str::to_owned);
+        assert_eq!(
+            router
+                .pending_restore(&route)
+                .unwrap_or_else(|| manual.clone()),
+            manual
+        );
     }
 
     #[test]
@@ -970,9 +1107,8 @@ mod route_verification_tests {
         };
         route.profile.output_alt = "alt".into();
         assert_eq!(route.backup(&[ep("alt", false, true)], false), None);
-        assert_eq!(
-            router.pending_restore(&route).unwrap(),
-            ["pc", "pc", "", "", "", ""]
-        );
+        router.requests[0].record(&result);
+        assert!(router.pending_restore(&route).is_none());
+        assert!(!router.requests[0].confirmed.load(Ordering::Acquire));
     }
 }
