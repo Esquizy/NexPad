@@ -273,9 +273,9 @@ impl App {
             let pending = self.router.pending_restore(&self.route);
             let mut original = audio::defaults();
             if let Some(pending) = pending {
-                for (id, saved) in original.iter_mut().zip(pending) {
-                    if !saved.is_empty() {
-                        *id = saved;
+                for (flow, saved) in original.chunks_exact_mut(3).zip(pending.chunks_exact(3)) {
+                    if saved.iter().any(|id| !id.is_empty()) {
+                        flow.clone_from_slice(saved);
                     }
                 }
             }
@@ -470,7 +470,10 @@ impl App {
         }
         let mut messages = Vec::new();
         let mut warning = false;
-        while let Some((msg, error)) = self.router.next() {
+        while let Some((msg, error, save)) = self.router.next() {
+            if let Some(save) = save {
+                save.apply(self.active_index(), &mut self.cfg.profiles);
+            }
             messages.push(msg);
             warning |= error;
         }

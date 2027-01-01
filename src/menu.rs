@@ -361,15 +361,16 @@ impl App {
                     self.remember()
                 }
 
-                self.route.profile.set_device(mic, id.clone());
+                self.route.profile.set_device(mic, id);
                 self.route.communications = self.cfg.communications;
                 if !mic {
                     self.route.profile.volume = None
                 }
-                if self.router.submit(&self.route, [!mic, mic]) {
-                    if let Some(i) = self.active_index().filter(|_| save) {
-                        self.cfg.profiles[i].set_device(mic, id);
-                    }
+                let target = self
+                    .active_index()
+                    .filter(|_| save)
+                    .map(|i| (i, &self.cfg.profiles[i]));
+                if self.router.submit_pick(&self.route, mic, target) {
                     log("INFO menu device requested");
                     self.say("Проверяем устройство", false)
                 } else {
