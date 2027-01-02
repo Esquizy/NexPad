@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::{canvas, heading, muted, MINT, MINT_ACCENT, SOFT};
+use crate::ui::{canvas, INK, MINT, MINT_ACCENT, SOFT};
 #[derive(Clone, Copy)]
 enum Row {
     Profile(usize),
@@ -8,7 +8,7 @@ enum Row {
     Volume,
     Mute(bool),
     Save,
-    Close,
+    Settings,
     Pick(usize),
     Back,
 }
@@ -80,6 +80,7 @@ pub struct Menu {
     origin: Origin,
     selected: usize,
     picker: Option<bool>,
+    settings: bool,
     save: bool,
     scroll: bool,
     placement: Option<Instant>,
@@ -111,6 +112,7 @@ impl App {
             origin,
             selected,
             picker: None,
+            settings: false,
             save: false,
             scroll: true,
             placement: Some(Instant::now() + Duration::from_millis(140)),
@@ -123,18 +125,11 @@ impl App {
         if self.cfg.feedback {
             shell::beep()
         }
-        let (w, h) = shell::size();
+        let area = shell::primary_work_area();
+        let w = (area.right - area.left).max(1) as f32;
+        let h = (area.bottom - area.top).max(1) as f32;
         let native = c.pixels_per_point() / z;
-        let zoom = (self.cfg.menu_scale as f32 / 100.)
-            .min(w * 0.94 / (540. * native))
-            .min(h * 0.92 / (635. * native))
-            .max(0.55);
-        let size = vec2(
-            540.,
-            (315. + 45. * self.cfg.profiles.iter().filter(|p| !p.hidden).count() as f32 + 140.)
-                .min(690.)
-                .min(h * 0.92 / (zoom * native)),
-        );
+        let (size, zoom) = menu_layout(w, h, native, self.cfg.menu_scale);
         let (left, top) = shell::menu_origin(
             shell::primary_work_area(),
             size.x * zoom * native,
@@ -218,20 +213,34 @@ impl App {
             }
             return v;
         }
-        let active = self.active_index();
-        let mut v: Vec<_> = self
-            .cfg
-            .profiles
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| !p.hidden)
-            .map(|(i, p)| {
-                (
-                    Row::Profile(i),
-                    format!("{}{}", if Some(i) == active { "●   " } else { "" }, p.name),
-                )
-            })
-            .collect();
+        if !m.settings {
+            let active = self.active_index();
+            let mut v: Vec<_> = self
+                .cfg
+                .profiles
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !p.hidden)
+                .map(|(i, p)| {
+                    (
+                        Row::Profile(i),
+                        format!(
+                            "{}   {}{}",
+                            if p.preset == Some(0) { "▣" } else { "▰" },
+                            p.name,
+                            if Some(i) == active {
+                                "     ● Активен"
+                            } else {
+                                ""
+                            }
+                        ),
+                    )
+                })
+                .collect();
+            v.push((Row::Settings, "⚙   Настройки".into()));
+            return v;
+        }
+        let mut v = vec![(Row::Back, "←   Назад".into())];
         v.push((
             Row::Output,
             format!(
@@ -277,7 +286,6 @@ impl App {
             }
             .into(),
         ));
-        v.push((Row::Close, "Закрыть меню".into()));
         v
     }
     pub fn nav(&mut self, c: &Context, key: u32) {
@@ -290,7 +298,10 @@ impl App {
         m.scroll = true;
         if key & 2 != 0 {
             if let Some(mic) = m.picker.take() {
-                m.selected = rows_offset(&self.cfg, mic)
+                m.selected = settings_offset(mic)
+            } else if m.settings {
+                m.settings = false;
+                m.selected = self.cfg.profiles.iter().filter(|p| !p.hidden).count();
             } else {
                 self.close_menu(c)
             }
@@ -328,10 +339,17 @@ impl App {
         }
         match row {
             Row::Profile(i) => self.switch(c, i),
-            Row::Close => self.close_menu(c),
+            Row::Settings => {
+                m.settings = true;
+                m.selected = 0;
+            }
             Row::Back => {
-                let mic = m.picker.take().unwrap();
-                m.selected = rows_offset(&self.cfg, mic)
+                if let Some(mic) = m.picker.take() {
+                    m.selected = settings_offset(mic);
+                } else {
+                    m.settings = false;
+                    m.selected = self.cfg.profiles.iter().filter(|p| !p.hidden).count();
+                }
             }
             Row::Mic | Row::Output => {
                 m.picker = Some(matches!(row, Row::Mic));
@@ -355,7 +373,7 @@ impl App {
             Row::Pick(i) => {
                 let mic = m.picker.take().unwrap();
                 let save = m.save;
-                m.selected = rows_offset(&self.cfg, mic);
+                m.selected = settings_offset(mic);
                 let id = self.endpoints[i].id.clone();
                 if !mic {
                     self.remember()
@@ -421,63 +439,70 @@ impl App {
             .frame(canvas(self.cfg.glass))
             .show(c, |u| {
                 u.horizontal(|u| {
-                    heading(
-                        u,
-                        match m.picker {
+                    u.label(
+                        RichText::new(match m.picker {
+                            None if m.settings => "Настройки",
                             None => "Быстрое меню",
                             Some(true) => "Микрофон",
                             _ => "Звук",
-                        },
+                        })
+                        .size(44.)
+                        .strong()
+                        .color(Color32::WHITE),
                     );
                     u.with_layout(Layout::right_to_left(Align::Center), |u| {
-                        if u.button("  ×  ").clicked() {
+                        if u.add(
+                            Button::new(RichText::new("×").size(38.).strong())
+                                .min_size(vec2(72., 58.)),
+                        )
+                        .clicked()
+                        {
                             click = Some(2)
                         }
                     });
                 });
                 u.add_space(6.);
                 ScrollArea::vertical()
-                    .max_height((u.available_height() - 62.).max(60.))
+                    .max_height((u.available_height() - 86.).max(60.))
                     .auto_shrink([false, false])
                     .show(u, |u| {
-                        u.spacing_mut().item_spacing.y = 4.;
+                        u.spacing_mut().item_spacing.y = 12.;
                         for (i, (row, label)) in rows.iter().enumerate() {
-                            if m.picker.is_none()
-                                && (i == 0
-                                    || (i > 0
-                                        && matches!(rows[i - 1].0, Row::Profile(_))
-                                        && !matches!(row, Row::Profile(_))))
-                            {
-                                muted(
-                                    u,
-                                    if matches!(row, Row::Profile(_)) {
-                                        "Режимы"
-                                    } else {
-                                        "Звук"
-                                    },
+                            if i == 0 && !m.settings {
+                                u.label(
+                                    RichText::new("ВЫБЕРИТЕ РЕЖИМ")
+                                        .size(22.)
+                                        .strong()
+                                        .color(MINT),
                                 );
                             }
                             let active = i == m.selected;
-                            let applied = matches!(row, Row::Profile(_)) && label.starts_with('●');
+                            let applied =
+                                matches!(row, Row::Profile(_)) && label.ends_with("● Активен");
                             let r = u.add_sized(
-                                [u.available_width(), 37.],
-                                Button::new(RichText::new(label).size(16.).color(if applied {
-                                    MINT
-                                } else {
-                                    Color32::WHITE
-                                }))
-                                .fill(if applied {
+                                [u.available_width(), if m.settings { 86. } else { 142. }],
+                                Button::new(
+                                    RichText::new(label)
+                                        .size(if m.settings { 32. } else { 44. })
+                                        .strong()
+                                        .color(if active { INK } else { Color32::WHITE }),
+                                )
+                                .fill(if active {
+                                    MINT_ACCENT
+                                } else if applied {
                                     Color32::from_rgb(36, 76, 64)
                                 } else {
                                     SOFT
                                 })
                                 .stroke(if active {
-                                    Stroke::new(2.0_f32, MINT_ACCENT)
+                                    Stroke::new(4.0_f32, Color32::WHITE)
+                                } else if applied {
+                                    Stroke::new(3.0_f32, MINT_ACCENT)
                                 } else {
-                                    Stroke::NONE
+                                    Stroke::new(1.0_f32, Color32::from_rgb(73, 80, 83))
                                 })
-                                .corner_radius(12)
-                                .truncate(),
+                                .corner_radius(18)
+                                .wrap(),
                             );
                             if r.clicked() {
                                 m.selected = i;
@@ -507,13 +532,14 @@ impl App {
                 {
                     u.colored_label(if *e { Color32::LIGHT_RED } else { MINT }, s);
                 } else {
-                    muted(
-                        u,
-                        if ps {
+                    u.label(
+                        RichText::new(if ps {
                             "↑ ↓   Выбор       ×   Открыть       ○   Назад       ← →   Громкость"
                         } else {
                             "↑ ↓   Выбор       A   Открыть       B   Назад       ← →   Громкость"
-                        },
+                        })
+                        .size(24.)
+                        .color(Color32::WHITE),
                     );
                 }
             });
@@ -522,13 +548,36 @@ impl App {
         }
     }
 }
-fn rows_offset(cfg: &Config, mic: bool) -> usize {
-    cfg.profiles.iter().filter(|p| !p.hidden).count() + mic as usize
+fn settings_offset(mic: bool) -> usize {
+    1 + mic as usize
+}
+
+fn menu_layout(w: f32, h: f32, native: f32, percent: u32) -> (Vec2, f32) {
+    let size = vec2(1440., 880.);
+    let physical = (w / 1920.).min(h / 1040.) * percent as f32 / 100.;
+    let zoom = physical.min(w * 0.94 / size.x).min(h * 0.94 / size.y) / native;
+    (size, zoom)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tv_menu_fits_and_scales_at_full_hd_and_4k() {
+        for (w, h, dpi) in [(1920., 1040., 1.), (3840., 2080., 1.5), (1280., 680., 1.)] {
+            for p in [80, 110, 200] {
+                let (size, zoom) = menu_layout(w, h, dpi, p);
+                assert!(size.x * zoom * dpi <= w * 0.95);
+                assert!(size.y * zoom * dpi <= h * 0.95);
+                if p == 110 && w >= 1920. {
+                    assert!(size.x * zoom * dpi >= w * 0.80);
+                }
+            }
+        }
+        assert_eq!(settings_offset(false), 1);
+        assert_eq!(settings_offset(true), 2);
+    }
+
     #[test]
     fn closing_a_controller_menu_never_unhides_the_launcher() {
         assert_eq!(
